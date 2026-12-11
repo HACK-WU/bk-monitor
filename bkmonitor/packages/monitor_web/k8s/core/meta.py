@@ -35,6 +35,8 @@ from monitor_web.k8s.core.promql_query import (
     format_promql_duration,
     get_k8s_adaptive_step,
     get_k8s_short_window,
+    is_k8s_list_query_optimize_enabled,
+    query_k8s_promql_legacy,
     query_k8s_promql_series,
 )
 
@@ -420,6 +422,17 @@ class K8sResourceMeta:
         """
         self.set_agg_method(method)
         try:
+            if not is_k8s_list_query_optimize_enabled(self.bk_biz_id):
+                self.set_agg_interval(start_time, end_time, step=K8S_BASE_STEP_SECONDS)
+                series = query_k8s_promql_legacy(
+                    bk_biz_id=self.bk_biz_id,
+                    promql=self.meta_prom_by_sort(order_by=order_by, page_size=page_size),
+                    start_time=start_time,
+                    end_time=end_time,
+                    interval=K8S_BASE_STEP_SECONDS,
+                )
+                return self._series_to_resource_objs(series, order_by=order_by, page_size=page_size)
+
             if method in {"avg", "max", "min"}:
                 adaptive_step = get_k8s_adaptive_step(start_time, end_time)
                 self.set_agg_interval(start_time, end_time, step=adaptive_step)

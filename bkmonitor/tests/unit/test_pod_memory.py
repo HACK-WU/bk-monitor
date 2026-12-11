@@ -66,6 +66,10 @@ def builders():
         "get_interval_number": lambda *_args, **_kwargs: 60,
         "time_interval_align": lambda ts, interval: ts - (ts % interval) if interval else ts,
         "timezone": SimpleNamespace(get_current_timezone_name=lambda: "Asia/Shanghai"),
+        "settings": SimpleNamespace(
+            K8S_LIST_QUERY_OPTIMIZE_ENABLED=True,
+            K8S_LIST_QUERY_OPTIMIZE_BIZ_WHITE_LIST=[],
+        ),
         "PrometheusTimeSeriesDataSource": SimpleNamespace(filter_dict_to_promql_match=lambda _f: ""),
         "get_cookies_filter": lambda: {},
         "gpu_or": lambda metric, filters: f"{metric}{{{filters}}}",

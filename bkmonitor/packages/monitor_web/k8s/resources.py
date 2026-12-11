@@ -33,6 +33,8 @@ from monitor_web.k8s.core.promql_query import (
     K8S_BASE_STEP_SECONDS,
     get_k8s_adaptive_step,
     get_k8s_short_window,
+    is_k8s_list_query_optimize_enabled,
+    query_k8s_promql_legacy,
     query_k8s_promql_series,
 )
 from monitor_web.k8s.scenario import get_all_metrics, get_metrics
@@ -767,7 +769,7 @@ class ListK8SResources(K8sOverviewResource):
             meta.filter.add(load_resource_filter(resource_type, values))
 
 
-class ResourceTrendResource(ApiAuthResource):
+class ResourceTrendResource(K8sOverviewResource):
     """资源数据视图"""
 
     class RequestSerializer(FilterDictSerializer):
@@ -804,16 +806,23 @@ class ResourceTrendResource(ApiAuthResource):
         resource_meta: K8sResourceMeta = load_resource_meta(resource_type, bk_biz_id, bcs_cluster_id)
         agg_method = validated_request_data["method"]
         resource_meta.set_agg_method(agg_method)
-        is_instant = agg_method in {"avg", "max", "min"}
-        if is_instant:
+        optimize_enabled = is_k8s_list_query_optimize_enabled(bk_biz_id)
+        if not optimize_enabled:
+            is_instant = False
             query_start_time, query_end_time = start_time, end_time
-            query_step = get_k8s_adaptive_step(start_time, end_time)
+            query_step = K8S_BASE_STEP_SECONDS
             resource_meta.set_agg_interval(start_time, end_time, step=query_step)
         else:
-            # sum / count 仅需最新时刻值，只查短尾窗（5~10m），无需回退历史全窗口
-            query_start_time, query_end_time = get_k8s_short_window(start_time, end_time)
-            query_step = K8S_BASE_STEP_SECONDS
-            resource_meta.set_agg_interval(query_start_time, query_end_time, step=query_step)
+            is_instant = agg_method in {"avg", "max", "min"}
+            if is_instant:
+                query_start_time, query_end_time = start_time, end_time
+                query_step = get_k8s_adaptive_step(start_time, end_time)
+                resource_meta.set_agg_interval(start_time, end_time, step=query_step)
+            else:
+                # sum / count 仅需最新时刻值，只查短尾窗（5~10m），无需回退历史全窗口
+                query_start_time, query_end_time = get_k8s_short_window(start_time, end_time)
+                query_step = K8S_BASE_STEP_SECONDS
+                resource_meta.set_agg_interval(query_start_time, query_end_time, step=query_step)
         ListK8SResources().add_filter(resource_meta, validated_request_data["filter_dict"])
         column = validated_request_data["column"]
         series_map = {}
@@ -851,6 +860,7 @@ class ResourceTrendResource(ApiAuthResource):
             bk_biz_id,
             step=query_step,
             instant=is_instant,
+            use_lightweight=optimize_enabled,
         )
         max_data_point = 0
         for line in series:
@@ -871,7 +881,7 @@ class ResourceTrendResource(ApiAuthResource):
                 (point for point in reversed(line.get("datapoints") or []) if point[0] is not None),
                 None,
             )
-            if last_valid_point is not None and last_valid_point[1] == max_data_point:
+            if last_valid_point is not None and (is_instant or last_valid_point[1] == max_data_point):
                 datapoints = [last_valid_point]
             else:
                 datapoints = []
@@ -952,7 +962,17 @@ class ResourceTrendResource(ApiAuthResource):
         bk_biz_id: int,
         step: int = K8S_BASE_STEP_SECONDS,
         instant: bool = False,
+        use_lightweight: bool | None = None,
     ) -> list[dict]:
+        enabled = is_k8s_list_query_optimize_enabled(bk_biz_id) if use_lightweight is None else use_lightweight
+        if not enabled:
+            return query_k8s_promql_legacy(
+                bk_biz_id=bk_biz_id,
+                promql=promql,
+                start_time=start_time,
+                end_time=end_time,
+                interval=step,
+            )
         return query_k8s_promql_series(
             bk_biz_id=bk_biz_id,
             promql=promql,

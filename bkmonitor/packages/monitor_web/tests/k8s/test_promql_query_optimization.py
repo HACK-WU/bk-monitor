@@ -35,9 +35,10 @@ from monitor_web.k8s.core.promql_query import (
     format_unify_query_promql_series,
     get_k8s_adaptive_step,
     get_k8s_short_window,
+    is_k8s_list_query_optimize_enabled,
     query_k8s_promql_series,
 )
-from monitor_web.k8s.resources import ResourceTrendResource
+from monitor_web.k8s.resources import K8sOverviewResource, ResourceTrendResource
 
 CLUSTER_ID = "BCS-K8S-00001"
 BIZ_ID = 2
@@ -569,8 +570,9 @@ class TestResourceTrendPromqlStrategy(TestCase):
         self.assertNotIn(":]", req["promql"])
         self.assertEqual(trends[0]["container_cpu_usage_seconds_total"]["datapoints"], [[0.25, END_TS * 1000]])
 
-    def test_resource_trend_inherits_api_auth_resource_and_checks_token_permission(self):
+    def test_resource_trend_inherits_k8s_overview_resource_and_checks_token_permission(self):
         self.assertTrue(issubclass(ResourceTrendResource, ApiAuthResource))
+        self.assertTrue(issubclass(ResourceTrendResource, K8sOverviewResource))
         fake_request = object()
         payload = {
             "bk_biz_id": BIZ_ID,
@@ -589,8 +591,166 @@ class TestResourceTrendPromqlStrategy(TestCase):
         ):
             validated = ResourceTrendResource().validate_request_data(payload)
 
-        mock_check_perm.assert_called_once_with(fake_request, payload)
+        expected_auth_data = {**payload, "type": "overview"}
+        mock_check_perm.assert_called_once_with(fake_request, expected_auth_data)
         self.assertEqual(validated["bcs_cluster_id"], CLUSTER_ID)
+
+    def test_gray_switch_controls_global_whitelist_and_legacy_fallback(self):
+        with patch("monitor_web.k8s.core.promql_query.settings") as mock_settings:
+            mock_settings.K8S_LIST_QUERY_OPTIMIZE_ENABLED = True
+            mock_settings.K8S_LIST_QUERY_OPTIMIZE_BIZ_WHITE_LIST = []
+            self.assertTrue(is_k8s_list_query_optimize_enabled(BIZ_ID))
+
+            mock_settings.K8S_LIST_QUERY_OPTIMIZE_ENABLED = False
+            mock_settings.K8S_LIST_QUERY_OPTIMIZE_BIZ_WHITE_LIST = [99]
+            self.assertFalse(is_k8s_list_query_optimize_enabled(BIZ_ID))
+            self.assertTrue(is_k8s_list_query_optimize_enabled(99))
+            self.assertTrue(is_k8s_list_query_optimize_enabled("99"))
+
+        meta = _make_meta(K8sContainerMeta)
+        start_ts = END_TS - FIVE_DAYS
+        legacy_series = [
+            {
+                "dimensions": {
+                    "workload_kind": "Deployment",
+                    "workload_name": "app",
+                    "namespace": "ns-a",
+                    "pod_name": "pod-a",
+                    "container_name": "c-a",
+                },
+                "datapoints": [[0.5, END_TS * 1000]],
+            }
+        ]
+        with (
+            patch("monitor_web.k8s.core.promql_query.settings") as mock_settings,
+            patch("monitor_web.k8s.core.promql_query.resource.grafana.graph_unify_query") as mock_graph_uq,
+            patch("monitor_web.k8s.core.promql_query.api.unify_query.query_data_by_promql") as mock_promql_uq,
+        ):
+            mock_settings.K8S_LIST_QUERY_OPTIMIZE_ENABLED = False
+            mock_settings.K8S_LIST_QUERY_OPTIMIZE_BIZ_WHITE_LIST = []
+            mock_graph_uq.return_value = {"series": legacy_series}
+
+            objs = meta.get_from_promql(
+                start_ts, END_TS, order_by="-container_cpu_usage_seconds_total", page_size=20, method="sum"
+            )
+            self.assertEqual(len(objs), 1)
+            mock_promql_uq.assert_not_called()
+            mock_graph_uq.assert_called_once()
+            legacy_req = mock_graph_uq.call_args.args[0]
+            self.assertEqual(legacy_req["start_time"], start_ts)
+            self.assertEqual(legacy_req["end_time"], END_TS)
+            self.assertEqual(legacy_req["type"], "range")
+            self.assertEqual(legacy_req["query_configs"][0]["interval"], 60)
+
+            mock_graph_uq.reset_mock()
+            with (
+                patch("monitor_web.k8s.resources.load_resource_meta", return_value=_make_meta(K8sContainerMeta)),
+                patch(
+                    "monitor_web.k8s.resources.resource.k8s.get_scenario_metric",
+                    return_value={"unit": "core", "name": "CPU"},
+                ),
+            ):
+                trends = ResourceTrendResource().perform_request(
+                    {
+                        "bk_biz_id": BIZ_ID,
+                        "bcs_cluster_id": CLUSTER_ID,
+                        "resource_type": "container",
+                        "scenario": "performance",
+                        "resource_list": ["ns-a|pod-a:c-a"],
+                        "start_time": start_ts,
+                        "end_time": END_TS,
+                        "method": "avg",
+                        "filter_dict": {},
+                        "column": "container_cpu_usage_seconds_total",
+                    }
+                )
+            self.assertEqual(len(trends), 1)
+            mock_promql_uq.assert_not_called()
+            mock_graph_uq.assert_called_once()
+            trend_req = mock_graph_uq.call_args.args[0]
+            self.assertEqual(trend_req["start_time"], start_ts)
+            self.assertEqual(trend_req["end_time"], END_TS)
+            self.assertEqual(trend_req["type"], "range")
+            self.assertEqual(trend_req["query_configs"][0]["interval"], 60)
+
+    def test_trend_reads_gray_switch_once_per_request(self):
+        start_ts = END_TS - FIVE_DAYS
+        meta = _make_meta(K8sContainerMeta)
+        series_resp = {
+            "series": [
+                _raw_series(
+                    {"namespace": "ns-a", "pod_name": "pod-a", "container_name": "c-a"},
+                    [[0.5, END_TS * 1000]],
+                )
+            ]
+        }
+        with (
+            patch("monitor_web.k8s.resources.is_k8s_list_query_optimize_enabled", side_effect=[True, False]) as mock_sw,
+            patch("monitor_web.k8s.resources.load_resource_meta", return_value=meta),
+            patch("monitor_web.k8s.resources.resource.k8s.get_scenario_metric", return_value={"unit": "", "name": ""}),
+            patch(
+                "monitor_web.k8s.core.promql_query.api.unify_query.query_data_by_promql", return_value=series_resp
+            ) as mock_uq,
+            patch("monitor_web.k8s.core.promql_query.resource.grafana.graph_unify_query") as mock_legacy,
+        ):
+            trends = ResourceTrendResource().perform_request(
+                {
+                    "bk_biz_id": BIZ_ID,
+                    "bcs_cluster_id": CLUSTER_ID,
+                    "resource_type": "container",
+                    "scenario": "performance",
+                    "resource_list": ["ns-a|pod-a:c-a"],
+                    "start_time": start_ts,
+                    "end_time": END_TS,
+                    "method": "avg",
+                    "filter_dict": {},
+                    "column": "container_cpu_usage_seconds_total",
+                }
+            )
+        mock_sw.assert_called_once_with(BIZ_ID)
+        mock_uq.assert_called_once()
+        mock_legacy.assert_not_called()
+        self.assertEqual(len(trends), 1)
+        self.assertEqual(trends[0]["container_cpu_usage_seconds_total"]["datapoints"], [[0.5, END_TS * 1000]])
+
+    def test_trend_instant_keeps_all_valid_single_points_without_max_ts_pruning(self):
+        start_ts = END_TS - FIVE_DAYS
+        meta = _make_meta(K8sContainerMeta)
+        series_resp = {
+            "series": [
+                _raw_series(
+                    {"namespace": "ns-a", "pod_name": "pod-a", "container_name": "c-a"},
+                    [[0.3, (END_TS - 1) * 1000]],
+                ),
+                _raw_series(
+                    {"namespace": "ns-a", "pod_name": "pod-b", "container_name": "c-b"},
+                    [[0.7, END_TS * 1000]],
+                ),
+            ]
+        }
+        column = "container_cpu_usage_seconds_total"
+        with (
+            patch("monitor_web.k8s.resources.load_resource_meta", return_value=meta),
+            patch("monitor_web.k8s.resources.resource.k8s.get_scenario_metric", return_value={"unit": "", "name": ""}),
+            patch("monitor_web.k8s.core.promql_query.api.unify_query.query_data_by_promql", return_value=series_resp),
+        ):
+            trends = ResourceTrendResource().perform_request(
+                {
+                    "bk_biz_id": BIZ_ID,
+                    "bcs_cluster_id": CLUSTER_ID,
+                    "resource_type": "container",
+                    "scenario": "performance",
+                    "resource_list": ["ns-a|pod-a:c-a", "ns-a|pod-b:c-b"],
+                    "start_time": start_ts,
+                    "end_time": END_TS,
+                    "method": "avg",
+                    "filter_dict": {},
+                    "column": column,
+                }
+            )
+        by_res = {item["resource_name"]: item[column]["datapoints"] for item in trends}
+        self.assertEqual(by_res["ns-a|pod-a:c-a"], [[0.3, (END_TS - 1) * 1000]])
+        self.assertEqual(by_res["ns-a|pod-b:c-b"], [[0.7, END_TS * 1000]])
 
 
 class TestPromqlTemplatesSyntaxAndSemantics(TestCase):

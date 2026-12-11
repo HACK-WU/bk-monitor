@@ -12,11 +12,12 @@ import math
 import re
 from typing import Any
 
+from django.conf import settings
 from django.utils import timezone
 
 from bkmonitor.data_source import PrometheusTimeSeriesDataSource
 from bkmonitor.utils.time_tools import time_interval_align
-from core.drf_resource import api
+from core.drf_resource import api, resource
 from monitor_web.grafana.utils import get_cookies_filter
 
 # 最新态查询（method=sum/count）短尾窗宽度（秒），覆盖采集周期与上报抖动
@@ -26,6 +27,49 @@ K8S_BASE_STEP_SECONDS = 60
 
 # 与 UnifyQuery.RE_DIMENSION_SUFFIX 保持一致：剥离多表关联后缀 "_tableN"
 RE_DIMENSION_SUFFIX = re.compile(r"_table\d+$")
+
+
+def is_k8s_list_query_optimize_enabled(bk_biz_id: int | str) -> bool:
+    """判断指定业务是否启用 K8s 列表/趋势 PromQL 查询优化（短尾窗+单点+轻量通道）。
+
+    - K8S_LIST_QUERY_OPTIMIZE_ENABLED=True：全量开启
+    - K8S_LIST_QUERY_OPTIMIZE_ENABLED=False：仅对 K8S_LIST_QUERY_OPTIMIZE_BIZ_WHITE_LIST 内业务灰度开启
+    """
+    if getattr(settings, "K8S_LIST_QUERY_OPTIMIZE_ENABLED", True):
+        return True
+    white_list = getattr(settings, "K8S_LIST_QUERY_OPTIMIZE_BIZ_WHITE_LIST", None) or []
+    return str(bk_biz_id) in {str(biz_id) for biz_id in white_list}
+
+
+def query_k8s_promql_legacy(
+    *,
+    bk_biz_id: int,
+    promql: str,
+    start_time: int,
+    end_time: int,
+    interval: int = K8S_BASE_STEP_SECONDS,
+) -> list[dict[str, Any]]:
+    """灰度关闭时的旧查询回退通道（沿用 GraphUnifyQueryResource 全窗口 range 查询）。"""
+    query_params = {
+        "bk_biz_id": bk_biz_id,
+        "query_configs": [
+            {
+                "data_source_label": "prometheus",
+                "data_type_label": "time_series",
+                "promql": promql,
+                "interval": interval,
+                "alias": "result",
+            }
+        ],
+        "expression": "",
+        "alias": "result",
+        "start_time": start_time,
+        "end_time": end_time,
+        "type": "range",
+        "slimit": 10001,
+        "down_sample_range": "",
+    }
+    return resource.grafana.graph_unify_query(query_params)["series"]
 
 
 def get_k8s_adaptive_step(start_time: int, end_time: int) -> int:
