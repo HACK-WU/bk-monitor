@@ -1,0 +1,745 @@
+"""
+Tencent is pleased to support the open source community by making 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+Copyright (C) 2017-2025 Tencent. All rights reserved.
+Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://opensource.org/licenses/MIT
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+specific language governing permissions and limitations under the License.
+"""
+
+import re
+from unittest import TestCase
+from unittest.mock import patch
+
+try:
+    import promql_parser
+except ImportError:  # pragma: no cover - optional in slim local venv
+    promql_parser = None
+
+from api.unify_query.default import QueryDataByPromqlResource
+from bkmonitor.share.api_auth_resource import ApiAuthResource
+from monitor_web.k8s.core.meta import (
+    K8sClusterMeta,
+    K8sContainerMeta,
+    K8sIngressMeta,
+    K8sNamespaceMeta,
+    K8sNodeMeta,
+    K8sPodMeta,
+    K8sServiceMeta,
+    K8sWorkloadMeta,
+)
+from monitor_web.k8s.core.promql_query import (
+    K8S_SHORT_WINDOW_SECONDS,
+    format_promql_duration,
+    format_unify_query_promql_series,
+    get_k8s_adaptive_step,
+    get_k8s_short_window,
+    query_k8s_promql_series,
+)
+from monitor_web.k8s.resources import ResourceTrendResource
+
+CLUSTER_ID = "BCS-K8S-00001"
+BIZ_ID = 2
+END_TS = 1700604800
+SEVEN_DAYS = 7 * 86400
+FIVE_DAYS = 5 * 86400
+
+
+def _raw_series(dimensions: dict[str, str], points: list[list[float | int | None]]) -> dict:
+    """构造 /query/ts/promql 原始响应行：columns=["_time", "_value"]，values=[[ts_ms, value], ...]。"""
+    keys = list(dimensions.keys())
+    return {
+        "name": "_result0",
+        "columns": ["_time", "_value"],
+        "types": ["time", "float"],
+        "group_keys": keys,
+        "group_values": [dimensions[k] for k in keys],
+        "values": [[ts, val] for val, ts in points],
+    }
+
+
+def _make_meta(meta_cls):
+    with patch("api.kubernetes.default.GetClusterInfoFromBcsSpaceResource.request", return_value={}):
+        return meta_cls(BIZ_ID, CLUSTER_ID)
+
+
+class TestAdaptiveStepAndFormatter(TestCase):
+    def test_adaptive_step_ladder_never_jumps_to_one_day(self):
+        cases = [
+            (0, 600, 60, "1m"),
+            (0, 3600, 60, "1m"),
+            (0, 3601, 300, "5m"),
+            (0, 6 * 3600, 300, "5m"),
+            (0, 24 * 3600, 900, "15m"),
+            (0, 72 * 3600, 1800, "30m"),
+            (0, FIVE_DAYS, 3600, "1h"),
+            (0, SEVEN_DAYS, 3600, "1h"),
+            (0, 30 * 86400, 7200, "2h"),
+        ]
+        for start, end, expected_step, expected_label in cases:
+            with self.subTest(duration=end - start):
+                step = get_k8s_adaptive_step(start, end)
+                self.assertEqual(step, expected_step)
+                self.assertEqual(format_promql_duration(step), expected_label)
+
+    def test_short_window_clamps_to_start_time(self):
+        self.assertEqual(get_k8s_short_window(END_TS - SEVEN_DAYS, END_TS), (END_TS - K8S_SHORT_WINDOW_SECONDS, END_TS))
+        self.assertEqual(get_k8s_short_window(END_TS - 300, END_TS), (END_TS - 300, END_TS))
+        self.assertEqual(get_k8s_short_window(END_TS - 600, END_TS), (END_TS - 600, END_TS))
+
+    def test_format_unify_query_promql_series_extracts_dimensions_and_points(self):
+        raw = [
+            {
+                "columns": ["_time", "_value"],
+                "group_keys": ["namespace_table0", "pod_name"],
+                "group_values": ["ns-a", "pod-a"],
+                "values": [
+                    [1700000000, 0],
+                    [1700000060000, float("nan")],
+                    [1700000120000, 12.5],
+                ],
+            }
+        ]
+        formatted = format_unify_query_promql_series(raw)
+        self.assertEqual(
+            formatted,
+            [
+                {
+                    "dimensions": {"namespace": "ns-a", "pod_name": "pod-a"},
+                    "datapoints": [
+                        [0, 1700000000000],
+                        [None, 1700000060000],
+                        [12.5, 1700000120000],
+                    ],
+                }
+            ],
+        )
+
+    def test_query_data_by_promql_serializer_accepts_instant(self):
+        for payload in (
+            {"promql": "up", "start": "100", "end": "200", "step": "60s", "instant": True, "not_time_align": True},
+            {"promql": "up", "start": "100", "end": "200", "step": "60s"},
+        ):
+            serializer = QueryDataByPromqlResource.RequestSerializer(data=payload)
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+            if "instant" in payload:
+                self.assertIs(serializer.validated_data["instant"], True)
+                self.assertIs(serializer.validated_data["not_time_align"], True)
+            else:
+                self.assertNotIn("instant", serializer.validated_data)
+                self.assertNotIn("not_time_align", serializer.validated_data)
+
+    def test_query_k8s_promql_series_propagates_cookies_filter_as_match(self):
+        with (
+            patch(
+                "monitor_web.k8s.core.promql_query.get_cookies_filter",
+                return_value={"namespace": "ns-share"},
+            ),
+            patch(
+                "api.unify_query.default.QueryDataByPromqlResource.perform_request", return_value={"series": []}
+            ) as mock_uq,
+        ):
+            query_k8s_promql_series(
+                bk_biz_id=BIZ_ID,
+                promql="up",
+                start_time=END_TS - 600,
+                end_time=END_TS,
+                step=60,
+                instant=False,
+            )
+        req = mock_uq.call_args.args[0]
+        self.assertTrue(req["match"])
+        self.assertIn("namespace='ns-share'", req["match"])
+
+    def test_query_k8s_promql_series_instant_does_not_truncate_end_time(self):
+        raw_end = END_TS + 17  # 非 3600 整除
+        with patch(
+            "api.unify_query.default.QueryDataByPromqlResource.perform_request", return_value={"series": []}
+        ) as mock_uq:
+            query_k8s_promql_series(
+                bk_biz_id=BIZ_ID,
+                promql="up",
+                start_time=raw_end - SEVEN_DAYS,
+                end_time=raw_end,
+                step=3600,
+                instant=True,
+            )
+        req = mock_uq.call_args.args[0]
+        self.assertIs(req["instant"], True)
+        self.assertEqual(req["end"], str(raw_end))
+        self.assertEqual(req["step"], "3600s")
+        self.assertEqual(req["bk_biz_ids"], [str(BIZ_ID)])
+
+
+class TestListResourcesPromqlStrategy(TestCase):
+    def test_sum_short_window_hit_skips_full_window_fallback(self):
+        meta = _make_meta(K8sContainerMeta)
+        start_ts = END_TS - SEVEN_DAYS
+        latest_ms = (END_TS - 60) * 1000
+        series = [
+            _raw_series(
+                {
+                    "workload_kind": "Deployment",
+                    "workload_name": "app",
+                    "namespace": "ns-a",
+                    "pod_name": f"pod-{i}",
+                    "container_name": f"c-{i}",
+                },
+                [[10.0 + i, latest_ms]],
+            )
+            for i in range(4)
+        ]
+
+        with patch(
+            "api.unify_query.default.QueryDataByPromqlResource.perform_request", return_value={"series": series}
+        ) as mock_uq:
+            result = meta.get_from_promql(
+                start_ts,
+                END_TS,
+                order_by="-container_cpu_usage_seconds_total",
+                page_size=4,
+                method="sum",
+            )
+
+        self.assertEqual(mock_uq.call_count, 1)
+        req = mock_uq.call_args.args[0]
+        self.assertNotIn("instant", req)
+        self.assertEqual(req["step"], "60s")
+        self.assertEqual(int(req["end"]) - int(req["start"]), K8S_SHORT_WINDOW_SECONDS)
+        self.assertIn("[1m:1m]", req["promql"])
+        self.assertEqual([obj.name for obj in result], ["c-3", "c-2", "c-1", "c-0"])
+
+    def test_sum_short_window_insufficient_falls_back_with_adaptive_step_and_merges(self):
+        meta = _make_meta(K8sContainerMeta)
+        start_ts = END_TS - SEVEN_DAYS
+        latest_ms = END_TS * 1000
+        old_ms = (END_TS - 3 * 86400) * 1000
+
+        short_resp = {
+            "series": [
+                _raw_series(
+                    {
+                        "workload_kind": "Deployment",
+                        "workload_name": "app",
+                        "namespace": "ns-a",
+                        "pod_name": "pod-1",
+                        "container_name": "live-a",
+                    },
+                    [[50.0, latest_ms]],
+                ),
+                # 重复同资源名不应被重复计入有效当前数
+                _raw_series(
+                    {
+                        "workload_kind": "Deployment",
+                        "workload_name": "app",
+                        "namespace": "ns-a",
+                        "pod_name": "pod-1",
+                        "container_name": "live-a",
+                    },
+                    [[49.0, latest_ms]],
+                ),
+            ]
+        }
+        fallback_resp = {
+            "series": [
+                _raw_series(
+                    {
+                        "workload_kind": "Deployment",
+                        "workload_name": "app",
+                        "namespace": "ns-a",
+                        "pod_name": "pod-1",
+                        "container_name": "live-a",
+                    },
+                    [[45.0, latest_ms]],
+                ),
+                _raw_series(
+                    {
+                        "workload_kind": "Deployment",
+                        "workload_name": "app",
+                        "namespace": "ns-a",
+                        "pod_name": "pod-old-1",
+                        "container_name": "hist-high",
+                    },
+                    [[80.0, old_ms]],
+                ),
+                _raw_series(
+                    {
+                        "workload_kind": "Deployment",
+                        "workload_name": "app",
+                        "namespace": "ns-a",
+                        "pod_name": "pod-old-2",
+                        "container_name": "hist-low",
+                    },
+                    [[20.0, old_ms]],
+                ),
+            ]
+        }
+
+        with patch(
+            "api.unify_query.default.QueryDataByPromqlResource.perform_request",
+            side_effect=[short_resp, fallback_resp],
+        ) as mock_uq:
+            result = meta.get_from_promql(
+                start_ts,
+                END_TS,
+                order_by="-container_cpu_usage_seconds_total",
+                page_size=2,
+                method="sum",
+            )
+
+        self.assertEqual(mock_uq.call_count, 2)
+        short_req = mock_uq.call_args_list[0].args[0]
+        fb_req = mock_uq.call_args_list[1].args[0]
+        self.assertEqual(short_req["step"], "60s")
+        self.assertEqual(fb_req["step"], "3600s")
+        self.assertIn("[1h])[1h:1h]", fb_req["promql"])
+        self.assertNotIn(":]", fb_req["promql"])
+        # 当前活跃资源排最前且去重，历史资源紧随其后按值降序
+        self.assertEqual([obj.name for obj in result], ["live-a", "hist-high", "hist-low"])
+
+    def test_sum_fallback_merges_fb_current_into_historical_without_overtaking_short_historical(self):
+        meta = _make_meta(K8sContainerMeta)
+        start_ts = END_TS - SEVEN_DAYS
+        latest_ms = END_TS * 1000
+        recent_stopped_ms = (END_TS - 180) * 1000
+        old_ms = (END_TS - 2 * 86400) * 1000
+
+        def _dims(pod: str, container: str) -> dict[str, str]:
+            return {
+                "workload_kind": "Deployment",
+                "workload_name": "app",
+                "namespace": "ns-a",
+                "pod_name": pod,
+                "container_name": container,
+            }
+
+        short_resp = {
+            "series": [
+                _raw_series(_dims("pod-live", "live-a"), [[10.0, latest_ms]]),
+                _raw_series(_dims("pod-recent", "recent-high"), [[80.0, recent_stopped_ms]]),
+            ]
+        }
+        # 阶段 2 中 bucket-low 在 1h 宽桶末点有值（被归为 fb_current），但不应挤在 recent-high 或 old-mid 前面
+        fallback_resp = {
+            "series": [
+                _raw_series(_dims("pod-live", "live-a"), [[9.0, latest_ms]]),
+                _raw_series(_dims("pod-bucket", "bucket-low"), [[30.0, latest_ms]]),
+                _raw_series(_dims("pod-old", "old-mid"), [[50.0, old_ms]]),
+            ]
+        }
+
+        with patch(
+            "api.unify_query.default.QueryDataByPromqlResource.perform_request",
+            side_effect=[short_resp, fallback_resp],
+        ) as mock_uq:
+            result = meta.get_from_promql(
+                start_ts,
+                END_TS,
+                order_by="-container_cpu_usage_seconds_total",
+                page_size=4,
+                method="sum",
+            )
+
+        self.assertEqual(mock_uq.call_count, 2)
+        self.assertEqual([obj.name for obj in result], ["live-a", "recent-high", "old-mid", "bucket-low"])
+
+    def test_fixed_agg_properties_do_not_pollute_state_or_fallback_stage(self):
+        fixed_props = (
+            "node_cpu_usage_ratio",
+            "node_gpu_usage_ratio",
+            "node_gpu_mem_usage_ratio",
+            "node_gpu_temperature",
+        )
+        start_ts = END_TS - SEVEN_DAYS
+
+        for meta_cls in (K8sClusterMeta, K8sNodeMeta):
+            for prop in fixed_props:
+                with self.subTest(meta=meta_cls.__name__, prop=prop):
+                    meta = _make_meta(meta_cls)
+                    meta.set_agg_method("sum")
+                    meta.set_agg_interval(END_TS - 600, END_TS, step=60)
+                    _ = getattr(meta, f"meta_prom_with_{prop}")
+                    self.assertEqual(meta.method, "sum")
+                    self.assertEqual(meta.agg_interval, "1m")
+                    self.assertEqual(meta.rate_window, "1m")
+
+        # 触发阶段 2 回退时，阶段 2 的 set_agg_interval 不因属性污染误走 7 天整段聚合
+        for prop in ("node_cpu_usage_ratio", "node_gpu_usage_ratio"):
+            with self.subTest(fallback_prop=prop):
+                meta = _make_meta(K8sNodeMeta)
+                observed_stage_states = []
+                original_set_agg_interval = meta.set_agg_interval
+
+                def _record_set_agg_interval(*args, **kwargs):
+                    original_set_agg_interval(*args, **kwargs)
+                    observed_stage_states.append((meta.method, meta.agg_interval, meta.agg_step))
+
+                with (
+                    patch.object(meta, "set_agg_interval", side_effect=_record_set_agg_interval),
+                    patch(
+                        "api.unify_query.default.QueryDataByPromqlResource.perform_request",
+                        side_effect=[{"series": []}, {"series": []}],
+                    ) as mock_uq,
+                ):
+                    meta.get_from_promql(
+                        start_ts,
+                        END_TS,
+                        order_by=f"-{prop}",
+                        page_size=20,
+                        method="sum",
+                    )
+
+                self.assertEqual(mock_uq.call_count, 2)
+                self.assertEqual(observed_stage_states, [("sum", "1m", "1m"), ("sum", "1h", "1h")])
+                fb_promql = mock_uq.call_args_list[1].args[0]["promql"]
+                self.assertNotIn("7d", fb_promql)
+
+    def test_sum_short_total_window_does_not_fallback_twice(self):
+        meta = _make_meta(K8sContainerMeta)
+        with patch(
+            "api.unify_query.default.QueryDataByPromqlResource.perform_request", return_value={"series": []}
+        ) as mock_uq:
+            result = meta.get_from_promql(
+                END_TS - 300,
+                END_TS,
+                order_by="-container_cpu_usage_seconds_total",
+                page_size=20,
+                method="sum",
+            )
+        self.assertEqual(mock_uq.call_count, 1)
+        self.assertEqual(result, [])
+
+    def test_avg_max_min_use_single_instant_query_with_adaptive_step(self):
+        meta = _make_meta(K8sContainerMeta)
+        start_ts = END_TS - FIVE_DAYS
+        resp = {
+            "series": [
+                _raw_series(
+                    {
+                        "workload_kind": "Deployment",
+                        "workload_name": "app",
+                        "namespace": "ns-a",
+                        "pod_name": "pod-a",
+                        "container_name": "c-a",
+                    },
+                    [[12.3, END_TS * 1000]],
+                )
+            ]
+        }
+
+        for method in ("avg", "max", "min"):
+            with (
+                self.subTest(method=method),
+                patch(
+                    "api.unify_query.default.QueryDataByPromqlResource.perform_request", return_value=resp
+                ) as mock_uq,
+            ):
+                result = meta.get_from_promql(
+                    start_ts,
+                    END_TS,
+                    order_by="-container_cpu_usage_seconds_total",
+                    page_size=20,
+                    method=method,
+                )
+                self.assertEqual(mock_uq.call_count, 1)
+                req = mock_uq.call_args.args[0]
+                self.assertIs(req["instant"], True)
+                self.assertEqual(req["step"], "3600s")
+                self.assertIn(f"{method}_over_time(rate(", req["promql"])
+                self.assertIn("[1h])[5d:1h]", req["promql"])
+                self.assertNotIn(":]", req["promql"])
+                self.assertEqual([obj.name for obj in result], ["c-a"])
+
+    def test_count_uses_short_window_and_no_over_time(self):
+        meta = _make_meta(K8sContainerMeta)
+        resp = {
+            "series": [
+                _raw_series(
+                    {
+                        "workload_kind": "Deployment",
+                        "workload_name": "app",
+                        "namespace": "ns-a",
+                        "pod_name": "pod-a",
+                        "container_name": "c-a",
+                    },
+                    [[1, END_TS * 1000]],
+                )
+            ]
+        }
+        with patch("api.unify_query.default.QueryDataByPromqlResource.perform_request", return_value=resp) as mock_uq:
+            result = meta.get_from_promql(
+                END_TS - SEVEN_DAYS,
+                END_TS,
+                order_by="-container_memory_working_set_bytes",
+                page_size=1,
+                method="count",
+            )
+        self.assertEqual(mock_uq.call_count, 1)
+        req = mock_uq.call_args.args[0]
+        self.assertNotIn("instant", req)
+        self.assertNotIn("_over_time", req["promql"])
+        self.assertIn("count by", req["promql"])
+        self.assertEqual([obj.name for obj in result], ["c-a"])
+
+
+class TestResourceTrendPromqlStrategy(TestCase):
+    def test_trend_sum_uses_short_window_only_and_handles_empty_or_stale_series(self):
+        start_ts = END_TS - SEVEN_DAYS
+        latest_ms = END_TS * 1000
+        stale_ms = (END_TS - 300) * 1000
+        raw = {
+            "series": [
+                _raw_series({"namespace": "ns-a", "pod_name": "pod-live"}, [[0, latest_ms]]),
+                _raw_series({"namespace": "ns-a", "pod_name": "pod-stale"}, [[42, stale_ms]]),
+                _raw_series({"namespace": "ns-a", "pod_name": "pod-empty"}, []),
+            ]
+        }
+        with (
+            patch("api.kubernetes.default.GetClusterInfoFromBcsSpaceResource.request", return_value={}),
+            patch(
+                "monitor_web.k8s.resources.resource.k8s.get_scenario_metric",
+                return_value={"unit": "bytes", "name": "Memory"},
+            ),
+            patch("api.unify_query.default.QueryDataByPromqlResource.perform_request", return_value=raw) as mock_uq,
+        ):
+            trends = ResourceTrendResource().perform_request(
+                {
+                    "bk_biz_id": BIZ_ID,
+                    "bcs_cluster_id": CLUSTER_ID,
+                    "resource_type": "pod",
+                    "scenario": "performance",
+                    "resource_list": ["ns-a|pod-live", "ns-a|pod-stale", "ns-a|pod-empty"],
+                    "start_time": start_ts,
+                    "end_time": END_TS,
+                    "method": "sum",
+                    "filter_dict": {},
+                    "column": "container_memory_working_set_bytes",
+                }
+            )
+
+        self.assertEqual(mock_uq.call_count, 1)
+        req = mock_uq.call_args.args[0]
+        self.assertNotIn("instant", req)
+        self.assertEqual(req["step"], "60s")
+        self.assertEqual(int(req["end"]) - int(req["start"]), K8S_SHORT_WINDOW_SECONDS)
+        by_name = {item["resource_name"]: item["container_memory_working_set_bytes"]["datapoints"] for item in trends}
+        self.assertEqual(by_name["ns-a|pod-live"], [[0, latest_ms]])
+        self.assertEqual(by_name["ns-a|pod-stale"], [])
+        self.assertEqual(by_name["ns-a|pod-empty"], [])
+
+    def test_trend_avg_uses_instant_query_and_adaptive_step(self):
+        start_ts = END_TS - SEVEN_DAYS
+        raw = {
+            "series": [
+                _raw_series(
+                    {"namespace": "ns-a", "pod_name": "pod-a", "container_name": "c-a"},
+                    [[0.25, END_TS * 1000]],
+                )
+            ]
+        }
+        with (
+            patch("api.kubernetes.default.GetClusterInfoFromBcsSpaceResource.request", return_value={}),
+            patch(
+                "monitor_web.k8s.resources.resource.k8s.get_scenario_metric",
+                return_value={"unit": "cores", "name": "CPU"},
+            ),
+            patch("api.unify_query.default.QueryDataByPromqlResource.perform_request", return_value=raw) as mock_uq,
+        ):
+            trends = ResourceTrendResource().perform_request(
+                {
+                    "bk_biz_id": BIZ_ID,
+                    "bcs_cluster_id": CLUSTER_ID,
+                    "resource_type": "container",
+                    "scenario": "performance",
+                    "resource_list": ["ns-a|pod-a:c-a"],
+                    "start_time": start_ts,
+                    "end_time": END_TS,
+                    "method": "avg",
+                    "filter_dict": {},
+                    "column": "container_cpu_usage_seconds_total",
+                }
+            )
+
+        self.assertEqual(mock_uq.call_count, 1)
+        req = mock_uq.call_args.args[0]
+        self.assertIs(req["instant"], True)
+        self.assertEqual(req["step"], "3600s")
+        self.assertIn("[1h])[7d:1h]", req["promql"])
+        self.assertNotIn(":]", req["promql"])
+        self.assertEqual(trends[0]["container_cpu_usage_seconds_total"]["datapoints"], [[0.25, END_TS * 1000]])
+
+    def test_resource_trend_inherits_api_auth_resource_and_checks_token_permission(self):
+        self.assertTrue(issubclass(ResourceTrendResource, ApiAuthResource))
+        fake_request = object()
+        payload = {
+            "bk_biz_id": BIZ_ID,
+            "bcs_cluster_id": CLUSTER_ID,
+            "column": "container_cpu_usage_seconds_total",
+            "resource_type": "pod",
+            "method": "sum",
+            "resource_list": ["ns-a|pod-a"],
+            "start_time": END_TS - 600,
+            "end_time": END_TS,
+            "filter_dict": {},
+        }
+        with (
+            patch("bkmonitor.share.api_auth_resource.get_request", return_value=fake_request),
+            patch("bkmonitor.share.api_auth_resource.check_api_permission") as mock_check_perm,
+        ):
+            validated = ResourceTrendResource().validate_request_data(payload)
+
+        mock_check_perm.assert_called_once_with(fake_request, payload)
+        self.assertEqual(validated["bcs_cluster_id"], CLUSTER_ID)
+
+
+class TestPromqlTemplatesSyntaxAndSemantics(TestCase):
+    """校验全部资源类型 × 聚合方法 × 代表指标生成的 PromQL 括号平衡、区间合法且无无步长子查询。"""
+
+    RANGE_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
+    VALID_RANGE_RE = re.compile(r"^\d+(ms|s|m|h|d|w|y)(:\d+(ms|s|m|h|d|w|y))?$")
+
+    def _assert_valid_promql_structure(self, promql: str):
+        self.assertNotIn(":]", promql, f"Unexpected empty subquery step in: {promql}")
+        # 校验 () / {} / [] 严格平衡
+        pairs = {")": "(", "}": "{", "]": "["}
+        stack = []
+        in_str = False
+        escaped = False
+        for ch in promql:
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in "({[":
+                stack.append(ch)
+            elif ch in ")}]":
+                self.assertTrue(stack and stack[-1] == pairs[ch], f"Unbalanced bracket {ch} in: {promql}")
+                stack.pop()
+        self.assertFalse(in_str, f"Unterminated string in: {promql}")
+        self.assertEqual(stack, [], f"Unclosed brackets {stack} in: {promql}")
+        # 校验所有 [range] / [range:step] 均为合法 PromQL duration，无空格或空步长
+        for match in self.RANGE_BRACKET_RE.finditer(promql):
+            self.assertRegex(match.group(1), self.VALID_RANGE_RE, f"Invalid range [{match.group(1)}] in: {promql}")
+        if promql_parser is not None:
+            self.assertIsNotNone(promql_parser.parse(promql))
+
+    def test_all_resource_types_and_methods_generate_valid_promql_without_empty_subquery_step(self):
+        cases = [
+            (
+                K8sContainerMeta,
+                [
+                    "container_cpu_usage_seconds_total",
+                    "container_memory_working_set_bytes",
+                    "container_cpu_cfs_throttled_ratio",
+                    "kube_pod_cpu_requests_ratio",
+                    "kube_pod_memory_limits_ratio",
+                    "container_gpu_utilization",
+                ],
+            ),
+            (
+                K8sPodMeta,
+                [
+                    "container_cpu_usage_seconds_total",
+                    "container_memory_working_set_bytes",
+                    "container_cpu_cfs_throttled_ratio",
+                    "nw_container_network_receive_bytes_total",
+                    "node_boot_time_seconds",
+                ],
+            ),
+            (
+                K8sWorkloadMeta,
+                [
+                    "container_cpu_usage_seconds_total",
+                    "container_memory_working_set_bytes",
+                    "container_cpu_cfs_throttled_ratio",
+                ],
+            ),
+            (
+                K8sNamespaceMeta,
+                [
+                    "container_cpu_usage_seconds_total",
+                    "container_memory_working_set_bytes",
+                    "container_cpu_cfs_throttled_ratio",
+                    "nw_container_network_receive_bytes_total",
+                    "container_gpu_utilization",
+                ],
+            ),
+            (
+                K8sNodeMeta,
+                [
+                    "node_cpu_seconds_total",
+                    "node_boot_time_seconds",
+                    "node_cpu_capacity_ratio",
+                    "node_memory_capacity_ratio",
+                    "node_memory_working_set_bytes",
+                    "node_gpu_mem_used",
+                    "node_gpu_anomaly_count",
+                ],
+            ),
+            (
+                K8sClusterMeta,
+                [
+                    "node_cpu_seconds_total",
+                    "node_boot_time_seconds",
+                    "node_cpu_capacity_ratio",
+                    "node_memory_capacity_ratio",
+                    "node_memory_working_set_bytes",
+                    "node_gpu_mem_used",
+                    "node_gpu_anomaly_count",
+                ],
+            ),
+            (K8sServiceMeta, ["nw_container_network_receive_bytes_total"]),
+            (K8sIngressMeta, ["nw_container_network_receive_bytes_total"]),
+        ]
+
+        start_ts = END_TS - SEVEN_DAYS
+        for meta_cls, metrics in cases:
+            for method in ("sum", "avg", "max", "min", "count"):
+                for metric in metrics:
+                    with self.subTest(meta=meta_cls.__name__, method=method, metric=metric):
+                        meta = _make_meta(meta_cls)
+                        meta.set_agg_method(method)
+                        meta.set_agg_interval(start_ts, END_TS)
+                        promql = meta.meta_prom_by_sort(order_by=f"-{metric}", page_size=20)
+                        self._assert_valid_promql_structure(promql)
+
+    def test_bare_gauge_drops_subquery_colon_while_composite_keeps_explicit_step(self):
+        start_ts = END_TS - SEVEN_DAYS
+
+        # 裸 gauge（container/workload/namespace/node）：去掉冒号，直接用 range vector [7d]
+        for meta_cls, metric in (
+            (K8sContainerMeta, "container_memory_working_set_bytes"),
+            (K8sWorkloadMeta, "container_memory_working_set_bytes"),
+            (K8sNamespaceMeta, "container_memory_working_set_bytes"),
+            (K8sNodeMeta, "node_boot_time_seconds"),
+            (K8sClusterMeta, "node_boot_time_seconds"),
+        ):
+            meta = _make_meta(meta_cls)
+            meta.set_agg_method("avg")
+            meta.set_agg_interval(start_ts, END_TS)
+            promql = getattr(meta, f"meta_prom_with_{metric}")
+            self.assertIn("[7d]", promql)
+            self.assertNotIn("[7d:", promql)
+            self._assert_valid_promql_structure(promql)
+
+        # 复合表达式（pod_memory_usage、gpu_or、capacity ratio）：保留显式步长子查询 [7d:1h]
+        for meta_cls, metric in (
+            (K8sPodMeta, "container_memory_working_set_bytes"),
+            (K8sNamespaceMeta, "container_gpu_utilization"),
+            (K8sNodeMeta, "node_gpu_mem_used"),
+            (K8sNodeMeta, "node_cpu_capacity_ratio"),
+            (K8sClusterMeta, "node_memory_capacity_ratio"),
+        ):
+            meta = _make_meta(meta_cls)
+            meta.set_agg_method("avg")
+            meta.set_agg_interval(start_ts, END_TS)
+            promql = getattr(meta, f"meta_prom_with_{metric}")
+            self.assertIn("[7d:1h]", promql)
+            self._assert_valid_promql_structure(promql)

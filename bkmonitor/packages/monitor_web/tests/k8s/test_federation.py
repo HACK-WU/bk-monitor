@@ -325,7 +325,7 @@ class TestFederatedResources(TestCase):
             with (
                 self.subTest(resource_type=resource_type),
                 patch(
-                    "monitor_web.grafana.resources.unify_query.GraphUnifyQueryResource.perform_request",
+                    "api.unify_query.default.QueryDataByPromqlResource.perform_request",
                     return_value={"series": []},
                 ) as query,
             ):
@@ -334,7 +334,8 @@ class TestFederatedResources(TestCase):
                 ResourceTrendResource().get_series_with_promql("node_cpu_seconds_total", 1, 60, 2)
                 self.assertEqual(query.call_count, 2)
                 for call in query.call_args_list:
-                    self.assertNotIn("required_promql_match", call.args[0]["query_configs"][0])
+                    self.assertFalse(call.args[0].get("match"))
+                    self.assertNotIn("namespace=", call.args[0]["promql"])
 
     def test_workload_tree_total_matches_namespace_counts(self):
         now = timezone.now()

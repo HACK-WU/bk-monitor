@@ -19,7 +19,6 @@ from django.core.paginator import Paginator
 from django.db.models import Count, Q, QuerySet
 from rest_framework import serializers
 
-from apm_web.utils import get_interval_number
 from bkm_space.errors import NoRelatedResourceError
 from bkm_space.validate import validate_bk_biz_id
 from bkmonitor.models import BCSWorkload
@@ -30,6 +29,12 @@ from metadata import models
 from monitor_web.k8s.core.federation import NAMESPACED_RESOURCES, get_federated_resource_scope
 from monitor_web.k8s.core.filters import load_resource_filter
 from monitor_web.k8s.core.meta import K8sResourceMeta, load_resource_meta
+from monitor_web.k8s.core.promql_query import (
+    K8S_BASE_STEP_SECONDS,
+    get_k8s_adaptive_step,
+    get_k8s_short_window,
+    query_k8s_promql_series,
+)
 from monitor_web.k8s.scenario import get_all_metrics, get_metrics
 
 SCENARIO_CHOICES = ["performance", "network", "capacity", "tke_gpu"]
@@ -762,7 +767,7 @@ class ListK8SResources(K8sOverviewResource):
             meta.filter.add(load_resource_filter(resource_type, values))
 
 
-class ResourceTrendResource(Resource):
+class ResourceTrendResource(ApiAuthResource):
     """资源数据视图"""
 
     class RequestSerializer(FilterDictSerializer):
@@ -799,7 +804,16 @@ class ResourceTrendResource(Resource):
         resource_meta: K8sResourceMeta = load_resource_meta(resource_type, bk_biz_id, bcs_cluster_id)
         agg_method = validated_request_data["method"]
         resource_meta.set_agg_method(agg_method)
-        resource_meta.set_agg_interval(start_time, end_time)
+        is_instant = agg_method in {"avg", "max", "min"}
+        if is_instant:
+            query_start_time, query_end_time = start_time, end_time
+            query_step = get_k8s_adaptive_step(start_time, end_time)
+            resource_meta.set_agg_interval(start_time, end_time, step=query_step)
+        else:
+            # sum / count 仅需最新时刻值，只查短尾窗（5~10m），无需回退历史全窗口
+            query_start_time, query_end_time = get_k8s_short_window(start_time, end_time)
+            query_step = K8S_BASE_STEP_SECONDS
+            resource_meta.set_agg_interval(query_start_time, query_end_time, step=query_step)
         ListK8SResources().add_filter(resource_meta, validated_request_data["filter_dict"])
         column = validated_request_data["column"]
         series_map = {}
@@ -830,10 +844,17 @@ class ResourceTrendResource(Resource):
             # 不用topk 因为有resource_list
             promql = getattr(resource_meta, f"meta_prom_with_{column}")
 
-        series = self.get_series_with_promql(promql, start_time, end_time, bk_biz_id)
+        series = self.get_series_with_promql(
+            promql,
+            query_start_time,
+            query_end_time,
+            bk_biz_id,
+            step=query_step,
+            instant=is_instant,
+        )
         max_data_point = 0
         for line in series:
-            if line["datapoints"]:
+            if line.get("datapoints"):
                 for point in reversed(line["datapoints"]):
                     if point[0] is not None:
                         max_data_point = max(max_data_point, point[1])
@@ -846,8 +867,12 @@ class ResourceTrendResource(Resource):
             if resource_type == "workload":
                 # workload 补充namespace
                 resource_name = f"{line['dimensions']['namespace']}|{resource_name}"
-            if line["datapoints"][-1][1] == max_data_point:
-                datapoints = line["datapoints"][-1:]
+            last_valid_point = next(
+                (point for point in reversed(line.get("datapoints") or []) if point[0] is not None),
+                None,
+            )
+            if last_valid_point is not None and last_valid_point[1] == max_data_point:
+                datapoints = [last_valid_point]
             else:
                 datapoints = []
             series_map[resource_name] = {
@@ -919,26 +944,20 @@ class ResourceTrendResource(Resource):
             if len(namespaces_by_legacy_name.get(resource_name, ())) == 1:
                 yield resource_name, line
 
-    def get_series_with_promql(self, promql: str, start_time: int, end_time: int, bk_biz_id: int) -> list[dict]:
-        interval = get_interval_number(start_time, end_time, interval=60)
-        query_params = {
-            "bk_biz_id": bk_biz_id,
-            "query_configs": [
-                {
-                    "data_source_label": "prometheus",
-                    "data_type_label": "time_series",
-                    "promql": promql,
-                    "interval": interval,
-                    "alias": "result",
-                }
-            ],
-            "expression": "",
-            "alias": "result",
-            "start_time": start_time,
-            "end_time": end_time,
-            "type": "range",
-            "slimit": 10001,
-            "down_sample_range": "",
-        }
-        series = resource.grafana.graph_unify_query(query_params)["series"]
-        return series
+    def get_series_with_promql(
+        self,
+        promql: str,
+        start_time: int,
+        end_time: int,
+        bk_biz_id: int,
+        step: int = K8S_BASE_STEP_SECONDS,
+        instant: bool = False,
+    ) -> list[dict]:
+        return query_k8s_promql_series(
+            bk_biz_id=bk_biz_id,
+            promql=promql,
+            start_time=start_time,
+            end_time=end_time,
+            step=step,
+            instant=instant,
+        )
