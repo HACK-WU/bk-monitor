@@ -183,6 +183,34 @@ class TestAdaptiveStepAndFormatter(TestCase):
         self.assertEqual(formatted[0]["datapoints"][0], [12.345679, 1700000000000])
         self.assertEqual(formatted[0]["datapoints"][1][0], float("inf"))
 
+    def test_format_unify_query_promql_series_passthrough_normalizes_points(self):
+        raw = [
+            {
+                "dimensions": {"pod_name": "pod-p"},
+                "datapoints": [
+                    [12.3456789, "1700000000"],
+                    [float("nan"), "2023-11-21T12:00:00Z"],
+                    [1.0, None],
+                    [2.0, "1700604780.5"],
+                    "bad-point",
+                ],
+            }
+        ]
+        formatted = format_unify_query_promql_series(raw)
+        self.assertEqual(
+            formatted,
+            [
+                {
+                    "dimensions": {"pod_name": "pod-p"},
+                    "datapoints": [
+                        [12.345679, 1700000000000],
+                        [None, 1700568000000],
+                        [2.0, 1700604780500],
+                    ],
+                }
+            ],
+        )
+
     def test_query_data_by_promql_serializer_accepts_instant(self):
         for payload in (
             {"promql": "up", "start": "100", "end": "200", "step": "60s", "instant": True, "not_time_align": True},

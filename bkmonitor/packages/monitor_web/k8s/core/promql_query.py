@@ -154,9 +154,24 @@ def _normalize_timestamp_ms(raw_time: Any) -> int | None:
             return None
     if not math.isfinite(ts):
         return None
-    if 0 < ts < 10**11:
+    # 仅将 2001 年之后的十位秒级时间戳视为秒，避免把较小的毫秒值误放大 1000 倍
+    if 1_000_000_000 <= ts < 10**11:
         ts *= 1000
     return int(ts)
+
+
+def _format_datapoint(raw_value: Any, raw_time: Any) -> list[Any] | None:
+    """归一化单个数据点：时间戳转毫秒，NaN 转 None，数值按 POINT_PRECISION 取整。"""
+    timestamp_ms = _normalize_timestamp_ms(raw_time)
+    if timestamp_ms is None:
+        return None
+    val = raw_value
+    if isinstance(val, float) and math.isnan(val):
+        val = None
+    elif isinstance(val, int | float) and not isinstance(val, bool):
+        # 对齐旧图表链路 data_format：数值按 POINT_PRECISION 取整
+        val = round(val, getattr(settings, "POINT_PRECISION", 6))
+    return [val, timestamp_ms]
 
 
 def format_unify_query_promql_series(raw_series: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -168,7 +183,27 @@ def format_unify_query_promql_series(raw_series: list[dict[str, Any]] | None) ->
     formatted: list[dict[str, Any]] = []
     for row in raw_series or []:
         if "datapoints" in row and "dimensions" in row and "values" not in row:
-            formatted.append({"dimensions": dict(row["dimensions"]), "datapoints": row["datapoints"]})
+            # 已格式化结构也走统一归一化，避免非毫秒时间戳 / NaN 绕过清洗
+            dimensions = dict(row["dimensions"])
+            datapoints: list[list[Any]] = []
+            skipped_point_count = 0
+            for point in row.get("datapoints") or []:
+                if not isinstance(point, list | tuple) or len(point) < 2:
+                    skipped_point_count += 1
+                    continue
+                formatted_point = _format_datapoint(point[0], point[1])
+                if formatted_point is None:
+                    skipped_point_count += 1
+                    continue
+                datapoints.append(formatted_point)
+            if skipped_point_count:
+                logger.warning(
+                    "skip %s invalid promql datapoints, name=%s, dimensions=%s",
+                    skipped_point_count,
+                    row.get("name"),
+                    dimensions,
+                )
+            formatted.append({"dimensions": dimensions, "datapoints": datapoints})
             continue
 
         dimensions = _extract_dimensions(row)
@@ -181,24 +216,18 @@ def format_unify_query_promql_series(raw_series: list[dict[str, Any]] | None) ->
         else:
             value_idx = 1
 
-        datapoints: list[list[Any]] = []
+        datapoints = []
         skipped_point_count = 0
         for point in row.get("values") or []:
             if len(point) <= max(time_idx, value_idx):
                 skipped_point_count += 1
                 continue
-            timestamp_ms = _normalize_timestamp_ms(point[time_idx])
-            if timestamp_ms is None:
+            formatted_point = _format_datapoint(point[value_idx], point[time_idx])
+            if formatted_point is None:
                 # 时间戳缺失/非法：跳过该点，避免污染后续末点筛选与排序
                 skipped_point_count += 1
                 continue
-            val = point[value_idx]
-            if isinstance(val, float) and math.isnan(val):
-                val = None
-            elif isinstance(val, int | float) and not isinstance(val, bool):
-                # 对齐旧图表链路 data_format：数值按 POINT_PRECISION 取整
-                val = round(val, getattr(settings, "POINT_PRECISION", 6))
-            datapoints.append([val, timestamp_ms])
+            datapoints.append(formatted_point)
 
         if skipped_point_count:
             logger.warning(

@@ -370,6 +370,7 @@ class QueryDataByPromqlResource(UnifyQueryAPIResource):
         step = serializers.RegexField(required=False, regex=r"^\d+(ms|s|m|h|d|w|y)$")
         timezone = serializers.CharField(required=False)
         instant = serializers.BooleanField(required=False)
+        # UQ 透传能力保留；当前 k8s 链路不使用；不设 default，未传时字段不进入请求体、由 UQ 按默认值处理
         not_time_align = serializers.BooleanField(required=False)
         down_sample_range = serializers.CharField(allow_blank=True, required=False)
         # 背景：默认情况下，unify-query 会对查询结果进行时序对齐，叠加上 SaaS 默认 drop 最后一个数据点逻辑，会导致数据不准确，
