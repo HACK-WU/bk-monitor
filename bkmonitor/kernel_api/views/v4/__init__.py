@@ -13,6 +13,7 @@ from .action_config import *  # noqa
 from .alert import *  # noqa
 from .apm import *  # noqa
 from .ascode import *  # noqa
+from .user_ascode import *  # noqa
 from .assign import *  # noqa
 from .bcs import *  # noqa
 from .bkm_cli import *  # noqa
@@ -26,6 +27,7 @@ from .grafana import *  # noqa
 from .import_export import *  # noqa
 from .kernel_rpc import *  # noqa
 from .mail_report import *  # noqa
+from .metric_collector_mcp import *  # noqa
 from .metrics import *  # noqa
 from .mcp import *  # noqa
 from .new_report import *  # noqa
@@ -34,8 +36,10 @@ from .openclaw import *  # noqa
 from .operation import *  # noqa
 from .plugin import *  # noqa
 from .relation import *  # noqa
+from .resource_find import *  # noqa
 from .recording_rule import *  # noqa
 from .recording_rule_mcp import *  # noqa
+from .rum_mcp import *  # noqa
 from .shield import *  # noqa
 from .strategy import *  # noqa
 from .strategy_v2 import *  # noqa
@@ -50,8 +54,10 @@ from .subscribe import *  # noqa
 from .log_collection_create import *  # noqa
 from .utils import *  # noqa
 from .unified_mcp import *  # noqa
+from .uptime_check_mcp import *  # noqa
 from .log_collection_update import *  # noqa
 from .ai_repo import *  # noqa
+from .ai_whale_mcp import *  # noqa
 from .log_collection_etl_preview import *  # noqa
 from .alert_v2 import *  # noqa
 from .log_collection_clean_config import *  # noqa

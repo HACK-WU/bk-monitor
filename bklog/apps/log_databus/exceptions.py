@@ -21,7 +21,12 @@ the project delivered to anyone in the future.
 
 from django.utils.translation import gettext_lazy as _
 
-from apps.exceptions import BaseException, ErrorCode
+from apps.exceptions import BaseException, ErrorCode, ValidationError
+
+
+class ClusteringSourceTimeMismatch(ValidationError):
+    """重新生成的清洗规则会改变聚类源表的字段取值或时间语义。"""
+
 
 # =================================================
 # 采集配置
@@ -160,6 +165,11 @@ class CollectorPluginNotImplemented(BaseCollectorPluginException):
     MESSAGE = _("采集插件无采集项实例")
 
 
+class CollectorPluginDataIdNotExistException(BaseCollectorPluginException):
+    ERROR_CODE = "121"
+    MESSAGE = _("采集插件没有 Data ID")
+
+
 class StorageNotExistException(BaseCollectorConfigException):
     ERROR_CODE = "201"
     MESSAGE = _("集群不存在")
@@ -223,6 +233,11 @@ class PublicESClusterNotExistException(BaseCollectorConfigException):
 class ESClusterAlreadyExistException(BaseCollectorConfigException):
     ERROR_CODE = "213"
     MESSAGE = _("ES集群已存在")
+
+
+class StorageSnapshotChanged(BaseCollectorConfigException):
+    ERROR_CODE = "214"
+    MESSAGE = _("采集项存储配置已变更，请刷新后重试")
 
 
 class EtlNotSupportedException(BaseCollectorConfigException):

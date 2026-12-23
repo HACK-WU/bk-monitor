@@ -2601,6 +2601,11 @@ class IssueSearchResource(Resource):
         return result
 
 
+# 单次归属校验允许拼接的天索引数量上限。索引名约 25 字节，30 个约 800 字节，
+# 远低于 ES 的 http.max_initial_line_length（默认 4KB）；超过则退回全索引通配。
+MAX_DAY_INDEXES_PER_QUERY = 30
+
+
 class IssueTrendResource(Resource):
     """按指定 Issue ID 批量查询趋势。"""
 
@@ -2625,16 +2630,7 @@ class IssueTrendResource(Resource):
     def perform_request(self, validated_request_data: dict) -> dict:
         bk_biz_ids = list(dict.fromkeys(validated_request_data["bk_biz_ids"]))
         requested_ids = list(dict.fromkeys(validated_request_data["issue_ids"]))
-        hits = (
-            IssueDocument.search(all_indices=True)
-            .filter("terms", _id=requested_ids)
-            .filter("terms", bk_biz_id=bk_biz_ids)
-            .source(False)
-            .params(size=len(requested_ids))
-            .execute()
-            .hits
-        )
-        allowed_ids = {hit.meta.id for hit in hits}
+        allowed_ids = self._get_allowed_issue_ids(requested_ids, bk_biz_ids)
         issue_ids = [issue_id for issue_id in requested_ids if issue_id in allowed_ids]
         if not issue_ids:
             return {}
@@ -2645,6 +2641,84 @@ class IssueTrendResource(Resource):
             trend_end_time=validated_request_data["trend_end_time"],
         )
         return handler.get_alert_trend(issue_ids)
+
+    @staticmethod
+    def _get_allowed_issue_ids(requested_ids: list[str], bk_biz_ids: list[int]) -> set[str]:
+        """返回 requested_ids 中确实属于 bk_biz_ids 的 id 集合（Issue 归属校验）。
+
+        性能说明：Issue 索引按天拆分（写索引 `write_YYYYMMDD_bkfta_issue`），写索引由
+        `IssueDocument.get_index_time()`（优先 create_time）决定，而 issue_id 内嵌的正是
+        create_time，因此可由 id 直接定位到天索引，把查询范围从 `bkfta_issue_*_read`
+        的全部历史索引收敛到 1~N 个。
+
+        功能说明：
+        1. `terms bk_biz_id` 条件不可省略 —— 它就是归属校验本身。去掉后其他业务的
+           Issue 也会通过校验，响应中会多出这些 ID 的全零曲线。
+        2. 天索引未命中的 id 会合并成**一次**全索引通配补查。这样以下漏查都能找回：
+           文档实际落在别的日期索引（迁移/回填）、该日读别名已被 ILM 清理（保留期
+           曾被调小、或轮转时同一物理索引累积了多种日期别名）、以及别名按天 00:00
+           过期与 id 精确时间戳之间的边界差。补查同样带 `bk_biz_id`，跨业务的 id
+           补查后仍是丢弃；最坏耗时约等于改造前（一次天索引 + 一次通配）。
+        """
+        day_indexes: list[str] = []
+        parseable_ids: list[str] = []
+        unparsable_ids: list[str] = []
+        for issue_id in requested_ids:
+            try:
+                timestamp = IssueDocument.parse_timestamp_by_id(issue_id)
+            except Exception:
+                # 正常请求不会进入该分支：IssueIDField 已在序列化层校验 id 可解析。
+                # 保留仅为防御内部调用绕过序列化校验的场景，此时退回全索引查询。
+                unparsable_ids.append(issue_id)
+                continue
+            parseable_ids.append(issue_id)
+            day_indexes.append(IssueDocument.build_read_index_name_by_timestamp(timestamp))
+
+        unique_day_indexes = sorted(set(day_indexes))
+        allowed_ids: set[str] = set()
+        if unique_day_indexes and len(unique_day_indexes) <= MAX_DAY_INDEXES_PER_QUERY:
+            allowed_ids = IssueTrendResource._query_allowed_ids(parseable_ids, bk_biz_ids, index=unique_day_indexes)
+        elif unique_day_indexes:
+            # 极端场景：id 横跨过多天索引，索引名列表会把 URL 撑超 ES 的
+            # http.max_initial_line_length（默认 4KB，约 150 个索引名）。
+            # 此时直接走一次全索引通配，行为与改造前一致。
+            logger.warning(
+                "[issue-trend] issue ids span %d day indices, fallback to all indices (bk_biz_ids=%s)",
+                len(unique_day_indexes),
+                bk_biz_ids,
+            )
+            return IssueTrendResource._query_allowed_ids(sorted(set(requested_ids)), bk_biz_ids)
+
+        # 未命中不等于"无权限"，见上面功能说明第 2 点；合并成一次补查，每请求最多一次。
+        unmatched_ids = [issue_id for issue_id in parseable_ids if issue_id not in allowed_ids]
+        unmatched_ids.extend(unparsable_ids)
+        if unmatched_ids:
+            logger.warning(
+                "[issue-trend] %d/%d issue ids unmatched in day indices, fallback to all indices, bk_biz_ids=%s",
+                len(unmatched_ids),
+                len(requested_ids),
+                bk_biz_ids,
+            )
+            allowed_ids |= IssueTrendResource._query_allowed_ids(sorted(set(unmatched_ids)), bk_biz_ids)
+        return allowed_ids
+
+    @staticmethod
+    def _query_allowed_ids(ids: list[str], bk_biz_ids: list[int], index: list[str] | None = None) -> set[str]:
+        """按 `_id` + `bk_biz_id` 查询命中的 Issue id 集合。
+
+        `bk_biz_id` 条件不可省略 —— 它就是归属校验本身，去掉会让其他业务的 Issue 通过。
+        `index` 为空时查全索引通配（`bkfta_issue_*_read`）。
+        """
+        search = IssueDocument.search(index=index) if index else IssueDocument.search(all_indices=True)
+        hits = (
+            search.filter("terms", _id=ids)
+            .filter("terms", bk_biz_id=bk_biz_ids)
+            .source(False)
+            .params(size=len(ids))
+            .execute()
+            .hits
+        )
+        return {hit.meta.id for hit in hits}
 
 
 class IssueDetailResource(Resource):
@@ -2698,6 +2772,24 @@ class IssueDetailResource(Resource):
         # 且自己曾经是别人的 split 产物时，前端可据此展示「来自合并 Issues 拆分」+「拆分依据」标签
         if not redirected_from:
             self._fill_split_info(display_id, bk_biz_id, result)
+
+        # 注入告警跟进与期限提醒扩展信息（向后兼容增量字段）
+        from bkmonitor.issue_followup.reminder import is_issue_overdue, serialize_reminder_schedule
+        from bkmonitor.models.issue import IssueReminderSchedule
+        from constants.issue import IssueFollowUpConstant
+
+        result["followup_api_version"] = IssueFollowUpConstant.FOLLOWUP_API_VERSION
+        sched = None
+        try:
+            sched = IssueReminderSchedule.objects.filter(bk_biz_id=bk_biz_id, issue_id=display_id).first()
+        except Exception:
+            logger.warning("[issue-followup] load reminder schedule failed (fail-open, issue_id=%s)", display_id)
+        if sched is not None:
+            result["expected_resolve_time"] = (
+                int(sched.expected_resolve_time.timestamp()) if sched.expected_resolve_time is not None else None
+            )
+        result["is_overdue"] = is_issue_overdue(result.get("status"), result.get("expected_resolve_time"))
+        result["reminder"] = serialize_reminder_schedule(sched)
 
         return result
 
@@ -2778,10 +2870,12 @@ class IssueDetailResource(Resource):
             else:
                 start_time = int(issue.create_time) - _FALLBACK_BUFFER
             end_time = int(time.time())
+            from bkmonitor.issue_followup.alert_relation import build_issue_alert_es_query
+
             search = (
                 AlertDocument.search(start_time=start_time, end_time=end_time)
                 .filter("term", **{"event.bk_biz_id": issue.bk_biz_id})
-                .filter("terms", issue_id=query_issue_ids)
+                .filter(build_issue_alert_es_query(query_issue_ids))
                 .sort({"create_time": {"order": "desc"}})
                 .params(size=1)
                 .source(["event.description"])
@@ -2806,11 +2900,17 @@ class IssueAlertDateHistogramResultResource(Resource):
         interval = validated_request_data.pop("interval", "auto")
         group_by = validated_request_data.pop("group_by", None)
         bucket_size = validated_request_data.pop("bucket_size", 100)
+        issue_scope_map = validated_request_data.pop("issue_scope_map", None)
         start_time = validated_request_data.get("start_time")
         end_time = validated_request_data.get("end_time")
 
         handler = AlertQueryHandler(**validated_request_data)
-        results = handler.date_histogram(interval=interval, group_by=group_by, bucket_size=bucket_size)
+        results = handler.date_histogram(
+            interval=interval,
+            group_by=group_by,
+            bucket_size=bucket_size,
+            issue_scope_map=issue_scope_map,
+        )
 
         if not results:
             return {"default_time_series": {"start_time": start_time, "end_time": end_time, "interval": interval}}
@@ -3713,15 +3813,21 @@ class IssueLogContentResource(Resource):
 
         matched_issue_ids = list(issue_meta)
 
-        # 3. 查询每个 issue 最新告警（top_hits 聚合，按 begin_time 降序取最新一条）
+        # 3. 查询每个 issue 最新告警（同时覆盖单值 issue_id 与多值 issue_ids）
+        from bkmonitor.issue_followup.alert_relation import build_issue_alert_es_query
+
         start_time = min(
             issue_meta[issue_id]["first_alert_time"] or IssueDocument.parse_timestamp_by_id(issue_id)
             for issue_id in matched_issue_ids
         )
         search_object = AlertDocument.search(start_time=start_time, end_time=int(time.time())).filter(
-            "terms", issue_id=matched_issue_ids
+            build_issue_alert_es_query(matched_issue_ids)
         )
-        issue_agg = search_object.aggs.bucket("issues", "terms", field="issue_id", size=len(matched_issue_ids))
+        issue_agg = search_object.aggs.bucket(
+            "issues",
+            "filters",
+            filters={iid: build_issue_alert_es_query([iid]).to_dict() for iid in matched_issue_ids},
+        )
         issue_agg.metric(
             "latest_alert",
             "top_hits",
@@ -3735,10 +3841,19 @@ class IssueLogContentResource(Resource):
             logger.exception("IssueLogContentResource AlertDocument query failed")
             return log_contents
 
-        # 4. 构建 issue_id -> AlertDocument 映射（直接从 top_hits _source 构造）
+        # 4. 构建 issue_id -> AlertDocument 映射（兼容 filters 聚合 dict/AttrDict 桶与旧单测 list 桶）
+        from elasticsearch_dsl.utils import AttrDict
+
         issue_alert_map: dict[str, AlertDocument] = {}
-        for issue_bucket in alert_data.aggs.issues.buckets:
-            if not hasattr(issue_bucket, "latest_alert") or not issue_bucket.latest_alert:
+        raw_buckets = getattr(getattr(alert_data.aggs, "issues", None), "buckets", None)
+        if isinstance(raw_buckets, dict | AttrDict):
+            bucket_items = [(k, raw_buckets[k]) for k in raw_buckets]
+        elif raw_buckets:
+            bucket_items = [(getattr(b, "key", None), b) for b in raw_buckets]
+        else:
+            bucket_items = []
+        for bucket_key, issue_bucket in bucket_items:
+            if not bucket_key or not hasattr(issue_bucket, "latest_alert") or not issue_bucket.latest_alert:
                 continue
             hits = issue_bucket.latest_alert.hits
             if not hits or not hits.hits:
@@ -3746,11 +3861,11 @@ class IssueLogContentResource(Resource):
             hit = hits.hits[0]
             source = hit.to_dict().get("_source", {})
             try:
-                issue_alert_map[issue_bucket.key] = AlertDocument(**source)
+                issue_alert_map[bucket_key] = AlertDocument(**source)
             except Exception:
                 logger.warning(
                     "IssueLogContentResource: failed to construct AlertDocument, issue_id=%s",
-                    issue_bucket.key,
+                    bucket_key,
                 )
 
         if not issue_alert_map:
@@ -5581,3 +5696,14 @@ def tapd_user_oauth_callback(request):
 
     # 6) 302 重定向到 success_url（含 # 的前端地址）
     return HttpResponseRedirect(success_url)
+
+
+# 导出告警跟进与期限提醒 Resource，供 core.drf_resource.resource.issue 自动注册
+from fta_web.issue.followup_resources import (  # noqa: E402, F401
+    AlertIssuesResource,
+    CreateIssueFromAlertResource,
+    CreateIssueShieldsResource,
+    LinkAlertToIssueResource,
+    ListIssueShieldsResource,
+    UpdateIssueDeadlineResource,
+)

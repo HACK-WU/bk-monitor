@@ -26,17 +26,20 @@
 
 import { computed, onScopeDispose, shallowRef, watch } from 'vue';
 
+import { supportsSpaceDirectoryPages } from 'monitor-common/utils/space-directory';
+import { resolveSelectedSpaces } from 'monitor-common/utils/space-selection';
 import { defineStore } from 'pinia';
 
 import { handleTransformToTimestampMs } from '../../components/time-range/utils';
 import { AlarmType } from '../../pages/alarm-center/typings';
-import { createAutoTimeRange } from '../../plugins/charts/failure-chart/failure-alarm-chart';
+import { createAutoTimeRange } from '../../plugins/charts/failure-chart/auto-time-range';
 import { useAppStore } from './app';
 import { fetchActionDetail, fetchAlarmDetail } from '@/pages/alarm-center/services/alarm-detail';
 
 import type { AlarmDetail } from '../../pages/alarm-center/typings/detail';
 import type { ActionDetail } from '@/pages/alarm-center/typings/action-detail';
 import type { DateValue } from '@blueking/date-picker';
+import type { ISpaceItem } from 'monitor-common/typings';
 
 export const useAlarmCenterDetailStore = defineStore('alarmCenterDetail', () => {
   /** 告警详情 */
@@ -54,7 +57,7 @@ export const useAlarmCenterDetailStore = defineStore('alarmCenterDetail', () => 
   const actionLoading = shallowRef(false);
   const alertError = shallowRef(false);
   const actionError = shallowRef(false);
-  const loading = computed(() => alarmType.value === AlarmType.ALERT ? alertLoading.value : actionLoading.value);
+  const loading = computed(() => (alarmType.value === AlarmType.ALERT ? alertLoading.value : actionLoading.value));
   let alertRequestId = 0;
   let actionRequestId = 0;
   const bizId = shallowRef<number>((window.bk_biz_id as number) || (window.cc_biz_id as number) || undefined);
@@ -73,8 +76,10 @@ export const useAlarmCenterDetailStore = defineStore('alarmCenterDetail', () => 
     return handleTransformToTimestampMs([startTime, endTime]);
   });
 
+  const resolvedSpace = shallowRef<ISpaceItem>();
   const bizItem = computed(() => {
-    return appStore.bizList.find(item => +item.id === +bizId.value);
+    const known = appStore.bizList.find(item => +item.id === +bizId.value);
+    return known ?? (resolvedSpace.value?.id === +bizId.value ? resolvedSpace.value : undefined);
   });
   const detail = computed(() => {
     return alarmType.value === AlarmType.ALERT ? alarmDetail.value : actionDetail.value;
@@ -84,14 +89,19 @@ export const useAlarmCenterDetailStore = defineStore('alarmCenterDetail', () => 
     const requestId = ++alertRequestId;
     const id = alarmId.value;
     const biz = bizId.value;
-    const isCurrent = () => requestId === alertRequestId && id === alarmId.value && biz === bizId.value
-      && alarmType.value === AlarmType.ALERT;
+    const isCurrent = () =>
+      requestId === alertRequestId &&
+      id === alarmId.value &&
+      biz === bizId.value &&
+      alarmType.value === AlarmType.ALERT;
     alertError.value = false;
     if (!id || alarmType.value !== AlarmType.ALERT) {
       alertLoading.value = false;
       alarmDetail.value = null;
+      resolvedSpace.value = undefined;
       return;
     }
+    if (resolvedSpace.value?.id !== +biz) resolvedSpace.value = undefined;
     if (alarmDetail.value?.id !== id || +alarmDetail.value?.bk_biz_id !== +biz) alarmDetail.value = null;
     alertLoading.value = true;
     try {
@@ -104,17 +114,25 @@ export const useAlarmCenterDetailStore = defineStore('alarmCenterDetail', () => 
       alarmDetail.value = data;
     } catch {
       if (isCurrent()) alertError.value = true;
+      return;
     } finally {
       if (isCurrent()) alertLoading.value = false;
     }
+    const context = window as Window & { __BK_WEWEB_DATA__?: { token?: string }; token?: string };
+    if (bizItem.value || context.token || context.__BK_WEWEB_DATA__?.token || !supportsSpaceDirectoryPages()) return;
+    const [space] = await resolveSelectedSpaces([biz]).catch(() => []);
+    if (isCurrent()) resolvedSpace.value = space;
   };
 
   const getActionDetailData = async () => {
     const requestId = ++actionRequestId;
     const id = actionId.value;
     const biz = bizId.value;
-    const isCurrent = () => requestId === actionRequestId && id === actionId.value && biz === bizId.value
-      && alarmType.value === AlarmType.ACTION;
+    const isCurrent = () =>
+      requestId === actionRequestId &&
+      id === actionId.value &&
+      biz === bizId.value &&
+      alarmType.value === AlarmType.ACTION;
     actionError.value = false;
     if (!id || alarmType.value !== AlarmType.ACTION) {
       actionLoading.value = false;
@@ -142,6 +160,7 @@ export const useAlarmCenterDetailStore = defineStore('alarmCenterDetail', () => 
     actionId.value = '';
     alarmDetail.value = null;
     actionDetail.value = null;
+    resolvedSpace.value = undefined;
     alertLoading.value = false;
     actionLoading.value = false;
     alertError.value = false;

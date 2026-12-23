@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 from rest_framework.exceptions import ValidationError
 
+from constants.alert import APMTargetType, EventTargetType
 from fta_web.alert import resources as alert_resources
 from fta_web.alert.handlers.base import BaseQueryHandler
 from fta_web.alert.resources import (
@@ -14,6 +15,8 @@ from fta_web.alert.resources import (
     AlertTopNResource,
     SearchAlertResource,
 )
+from fta_web.alert_v2.resources import AlertDetailResource as AlertDetailV2Resource
+from fta_web.alert_v2.target import APMServiceTarget
 
 
 class TestAlertTopNResource:
@@ -140,18 +143,105 @@ class TestAlertTopNResource:
 
 
 class TestAlertDetailResource:
+    @pytest.mark.parametrize("historical", [True, False])
+    def test_dispatch_history_survives_v2_detail_without_inventing_fields(self, monkeypatch, historical):
+        group = {"group_id": 5, "group_name": "example"}
+        info = {"group_info": group, "rule_snaps": {"1": {"id": 1}}}
+        extra = {"matched_rule_info": info}
+        if not historical:
+            info["dispatch_result"] = {"noise": True, "noise_scopes": ["dispatch"]}
+            info["matched_rules"] = [{**group, "rule_id": 1, "matched_at": 101, "action_types": ["noise"]}]
+            extra["dispatch_evaluation"] = {
+                "status": "matched",
+                "evaluated_at": 103,
+                "notification": {"source": "suppressed", "user_groups": [], "follow_groups": []},
+            }
+        doc = alert_resources.AlertDocument(
+            id="17000000001",
+            alert_name="example",
+            severity=2,
+            duration=0,
+            shield_left_time=0,
+            begin_time=100,
+            create_time=100,
+            latest_time=100,
+            first_anomaly_time=100,
+            event={"bk_biz_id": 2, "plugin_id": "example", "metric": [], "tags": []},
+            extra_info=extra,
+        )
+        monkeypatch.setattr(alert_resources.AlertDocument, "get", lambda _: doc)
+        monkeypatch.setattr(alert_resources.AIOPSManager, "get_graph_panel", lambda _: None)
+        monkeypatch.setattr(AlertDetailV2Resource, "get_relation_info", lambda *_: "")
+        monkeypatch.setattr(alert_resources, "get_alert_related_links", lambda _: [])
+        monkeypatch.setattr(alert_resources, "get_alert_graph_filter", lambda _: None)
+        monkeypatch.setattr(alert_resources.PluginTranslator, "translate", lambda *_: {"example": "Example"})
+        monkeypatch.setattr(alert_resources, "resource", MagicMock())
+        alert_resources.resource.alert.alert_related_info.return_value = {}
+        result = AlertDetailV2Resource().request(id=doc.id, bk_biz_id=2)["extra_info"]
+        if historical:
+            assert result["dispatch_evaluation"] == {"status": "matched", "evaluated_at": None}
+            assert "matched_rules" not in result["matched_rule_info"]
+        else:
+            assert result["dispatch_evaluation"] == extra["dispatch_evaluation"]
+            assert result["matched_rule_info"]["matched_rules"] == info["matched_rules"]
+            assert result["matched_rule_info"]["dispatch_result"] == {"noise": False, "noise_scopes": ["dispatch"]}
+            assert doc.to_dict()["extra_info"]["matched_rule_info"]["dispatch_result"]["noise"] is True
+
+    def test_ownership_check_reads_only_scope_fields(self, monkeypatch):
+        alert_id = "17000000001"
+        doc = SimpleNamespace(id=alert_id, bk_tenant_id="demo", event=SimpleNamespace(bk_biz_id="7"))
+        read = MagicMock(return_value=[doc])
+        monkeypatch.setattr(alert_resources.AlertDocument, "mget", read)
+        monkeypatch.setattr(alert_resources.AlertDocument, "get", lambda *_: pytest.fail("unexpected full detail"))
+        monkeypatch.setattr(alert_resources, "get_request_tenant_id", lambda: "demo")
+        detail = AlertDetailResource()
+        params = {"id": alert_id, "bk_biz_id": "7"}
+        assert not detail.validate_request_data(params)["ownership_only"]
+        assert not detail.validate_request_data({**params, "ownership_only": "false"})["ownership_only"]
+        assert detail.request(**params, ownership_only="true") == {"id": alert_id, "bk_biz_id": 7}
+        read.assert_called_once_with(ids=[alert_id], fields=["id", "bk_tenant_id", "event.bk_biz_id"])
+
     @pytest.mark.parametrize(
-        ("relation_info", "expected_relation_info", "expected_relation_data"),
+        "case", ["missing", "ambiguous", "alert", "business", "tenant", "no_tenant", "no_event", "zero"]
+    )
+    def test_ownership_check_rejects_unverified_scope(self, monkeypatch, case):
+        alert_id = "17000000001"
+        doc = SimpleNamespace(
+            id="17000000002" if case == "alert" else alert_id,
+            bk_tenant_id={"tenant": "other", "no_tenant": None}.get(case, "demo"),
+            event=None if case == "no_event" else SimpleNamespace(bk_biz_id=8 if case == "business" else 7),
+        )
+        docs = {"missing": [], "ambiguous": [doc, doc]}.get(case, [doc])
+        monkeypatch.setattr(alert_resources.AlertDocument, "mget", lambda **kwargs: docs)
+        monkeypatch.setattr(alert_resources, "get_request_tenant_id", lambda: "demo")
+        monkeypatch.setattr(alert_resources.settings, "ENABLE_MULTI_TENANT_MODE", True)
+        with pytest.raises(alert_resources.AlertNotFoundError):
+            AlertDetailResource().request(id=alert_id, bk_biz_id=0 if case == "zero" else 7, ownership_only=True)
+
+    @pytest.mark.parametrize(
+        ("relation_info", "expected_relation_info", "expected_relation_data", "target_type", "link_types"),
         [
-            ("recent", "topo recent", None),
-            ('{"logText": "error"}', None, {"logText": "error", "_alert_topo_info": "topo"}),
+            ("recent", "topo recent", None, EventTargetType.HOST, []),
+            (
+                '{"logText": "error"}',
+                None,
+                {"logText": "error", "_alert_topo_info": "topo"},
+                APMTargetType.SERVICE,
+                ["apm_trace"],
+            ),
         ],
     )
     def test_perform_request_allows_empty_graph_panel(
-        self, monkeypatch, relation_info, expected_relation_info, expected_relation_data
+        self, monkeypatch, relation_info, expected_relation_info, expected_relation_data, target_type, link_types
     ):
         alert_id = "17742505258462064"
-        fake_alert = SimpleNamespace(event=SimpleNamespace(bk_biz_id=8))
+        fake_alert = SimpleNamespace(
+            event=SimpleNamespace(bk_biz_id=8, target_type=target_type, target="shop:checkout", time=1700000600),
+            strategy=None,
+            origin_alarm={},
+            duration=60,
+        )
+        monkeypatch.setattr(APMServiceTarget, "list_related_log_targets", lambda _self: [])
         related_info_calls = []
 
         def fake_alert_related_info(**kwargs):
@@ -183,6 +273,8 @@ class TestAlertDetailResource:
 
         assert result["graph_panel"] is None
         assert result["plugin_display_name"] == "Test Plugin"
+        assert [link["type"] for link in result["related_links"]] == link_types
+        assert result["extra_info"]["dispatch_evaluation"] == {"status": "unknown", "evaluated_at": None}
         assert related_info_calls == [{"alerts": [fake_alert]}]
         if expected_relation_data is None:
             assert result["relation_info"] == expected_relation_info

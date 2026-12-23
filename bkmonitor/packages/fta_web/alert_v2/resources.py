@@ -40,6 +40,7 @@ from constants.apm import ApmAlertHelper
 from constants.data_source import DataTypeLabel, DataSourceLabel
 from core.drf_resource import Resource, resource, api
 from fta_web.alert.resources import AlertDetailResource as BaseAlertDetailResource
+from fta_web.alert.resources import AlertGraphQueryResource as _BaseAlertGraphQueryResource
 from fta_web.alert_v2.target import BaseTarget, get_target_instance
 from monitor_web.data_explorer.event.constants import EventSource
 from monitor_web.data_explorer.event.resources import (
@@ -56,6 +57,22 @@ from apm_web.event.resources import (
 )
 
 from monitor_web.data_explorer.event.utils import get_cluster_table_map, k8s_cond_handler
+from monitor_web.scene_view.resources.custom_metric import GraphDrillDownResource as _BaseGraphDrillDownResource
+
+
+class AlertGraphQueryResource(_BaseAlertGraphQueryResource):
+    def get_graph_query_params(self, params: dict, alert: AlertDocument) -> dict:
+        prepared = ApmAlertHelper.prepare_graph_query(super().get_graph_query_params(params, alert), alert.strategy)
+        # Only an in-process caller may supply a guard, never an HTTP parameter.
+        if isinstance(self.context, dict) and "authorize_graph" in self.context:
+            self.context["authorize_graph"](alert, prepared)
+        return prepared
+
+
+class AlertGraphDrillDownResource(_BaseGraphDrillDownResource):
+    def perform_request(self, params: dict) -> list:
+        strategy = AlertDocument.get(params["alert_id"]).strategy if params.get("alert_id") else None
+        return super().perform_request(ApmAlertHelper.prepare_graph_query(params, strategy))
 
 
 class AlertDetailResource(BaseAlertDetailResource):
@@ -727,10 +744,14 @@ class AlertTracesResource(Resource):
         # 获取 APM 目标信息
         apm_targets: list[dict[str, Any]] = target.list_related_apm_targets()
         if not apm_targets:
+            if apm_targets == [] and isinstance(self.context, dict) and "authorize_traces" in self.context:
+                self.context["authorize_traces"](alert, None)
             return {"query_config": {}, "list": []}
 
         bk_biz_id: int = alert.event.bk_biz_id
         apm_target: dict[str, Any] = apm_targets[0]
+        if isinstance(self.context, dict) and "authorize_traces" in self.context:
+            self.context["authorize_traces"](alert, apm_target)
 
         # 构建查询时间范围
         dimensions: dict[str, Any] = self._get_dimensions(alert)

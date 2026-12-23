@@ -17,6 +17,12 @@ from bkmonitor.models import NO_DATA_TAG_DIMENSION
 from constants.apm import CachedEnum
 
 
+AI_ANALYZE_TAG = "is_ai_analyze"
+NOISE_TAG = "is_noise"
+DISPATCH_SUPPRESSED_TAG = "is_dispatch_suppressed"
+AI_SUPPRESSED_TAG = "is_ai_suppressed"
+
+
 class EventTargetType:
     EMPTY = ""
     HOST = "HOST"

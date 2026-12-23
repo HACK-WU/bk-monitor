@@ -14,6 +14,7 @@ import logging
 import re
 import secrets
 import string
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
@@ -25,6 +26,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 from core.drf_resource import api
 from metadata import models
 from metadata.config import DATABASE_CONNECTION_NAME
+from metadata.models.constants import DT_TIME_STAMP
 from metadata.models.data_link.constants import MATCH_DATA_NAME_PATTERN, DataLinkNameScene
 
 logger = logging.getLogger("metadata")
@@ -39,6 +41,7 @@ BKBASE_RESULT_TABLE_FIELD_TYPE_MAP = {
 
 RANDOM_NAME_STRATEGIES = {
     "bk_standard_v2_time_series": DataLinkNameScene.STANDARD_V2_TIME_SERIES,
+    "uptimecheck_time_series": DataLinkNameScene.UPTIMECHECK,
     "bk_standard_time_series": DataLinkNameScene.STANDARD_PLUGIN,
     "bk_exporter_time_series": DataLinkNameScene.EXPORTER_PLUGIN,
     "graph_relation_time_series": DataLinkNameScene.GRAPH,
@@ -216,6 +219,7 @@ def find_registered_bkdata_data_id_name(data_source: "DataSource", namespace: st
             bk_tenant_id=data_source.bk_tenant_id,
             namespace=namespace,
             bk_data_id=data_source.bk_data_id,
+            event_type_override__isnull=True,
         )
         .exclude(name="")
         .only("name")
@@ -340,6 +344,7 @@ def get_bkbase_raw_data_id_name(data_source, table_id, namespace=settings.DEFAUL
             bk_tenant_id=data_source.bk_tenant_id,
             namespace=namespace,
             bk_data_id=source_data_id,
+            event_type_override__isnull=True,
         )
         .exclude(name="")
         .values_list("name", flat=True)
@@ -394,16 +399,16 @@ def get_data_source_related_info(bk_data_id):
     logger.info("get_data_source_related_info: try to get data_source related info for bk_data_id->[%s]", bk_data_id)
     try:
         ds = models.DataSource.objects.get(bk_data_id=bk_data_id)
-        dsrt = models.DataSourceResultTable.objects.get(bk_data_id=bk_data_id)
-        table_id = dsrt.table_id
-
-        vm_record = models.AccessVMRecord.objects.filter(result_table_id=table_id)
-
-        if vm_record.exists():
-            vm_record = vm_record.first()
-            vm_result_table_id = vm_record.vm_result_table_id
-        else:
-            vm_result_table_id = None
+        table_id = (
+            models.DataSourceResultTable.get_primary_relations(bk_tenant_id=ds.bk_tenant_id, bk_data_id=bk_data_id)
+            .get()
+            .table_id
+        )
+        vm_result_table_id = (
+            models.AccessVMRecord.objects.filter(bk_tenant_id=ds.bk_tenant_id, result_table_id=table_id)
+            .values_list("vm_result_table_id", flat=True)
+            .first()
+        )
 
         return {
             "bk_data_id": bk_data_id,
@@ -420,7 +425,7 @@ def get_data_source_related_info(bk_data_id):
         return {}
 
 
-def generate_result_table_field_list(table_id, bk_tenant_id):
+def generate_result_table_field_list(table_id, bk_tenant_id, *, unique_field_list: Sequence[str] = ()):
     """
     生成结果表字段列表,供BkBase V4链路配置使用
     @param table_id: 监控平台结果表ID
@@ -442,10 +447,9 @@ def generate_result_table_field_list(table_id, bk_tenant_id):
         field_type = BKBASE_RESULT_TABLE_FIELD_TYPE_MAP.get(field["field_type"], field["field_type"])
         tag = field["tag"]
 
-        # 比较字段名，忽略大小写
-        if field_name.lower() == "dteventtimestamp".lower():
-            logger.info("generate_result_table_field_list: skip dteventtimestamp")
-            continue  # 跳过dtEventTimestamp字段
+        # BKBase 通常自动生成时间字段；ES 回写主键必须在结果表中显式声明。
+        if field_name.lower() == DT_TIME_STAMP.lower() and field_name not in unique_field_list:
+            continue
 
         # 如果tag不是 'dimension'，则 is_dimension 为 False
         is_dimension = tag == "dimension"

@@ -12,12 +12,15 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import re
 import secrets
 import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier
 from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -41,6 +44,7 @@ if not settings.configured:
 
 from bkmonitor.utils import tenant
 from kernel_api.mcp_read_routes import APPLICATION_READ_BACKENDS, MCP_READ_PREFIX, is_application_read_route
+from kernel_api.metric_collector_errors import CONFIGMAP_WRITE_ERRORS
 from kernel_api.unified_mcp import permissions as auth, registry
 
 
@@ -89,7 +93,7 @@ def request_factory():
         elif method == "HEAD":
             request = factory.head(path, body or {})
         else:
-            request = factory.post(path, json.dumps(body or {}), content_type="application/json")
+            request = factory.generic(method, path, json.dumps(body or {}), content_type="application/json")
         request.META["HTTP_X_BKAPI_MCP_SERVER_NAME"] = "bk-monitor-prod-unified"
         request.user = NS(username="alice", tenant_id="system", is_authenticated=True)
         request.jwt = NS(is_valid=True, user={"username": "alice", "verified": True})
@@ -136,6 +140,14 @@ def io(monkeypatch):
     monkeypatch.setattr(auth, "_log_iam", lambda user: iam)
     monkeypatch.setattr(auth, "log_index_sets", catalog)
     monkeypatch.setattr(auth, "_monitor_permission", lambda user: monitor)
+    # 这里只替换外部角色查询，V4 用户授权组合由 test_user_as_code 覆盖。
+    monkeypatch.setattr(
+        auth,
+        "_can_import_dashboards",
+        lambda user, biz: monitor.iam_client.is_allowed(
+            monitor.make_request("manage_dashboard_v2", [auth._business_resource(biz)])
+        ),
+    )
     dispatcher = ModuleType("kernel_api.unified_mcp.dispatcher")
     dispatcher.dispatch_tool = Mock(return_value={"ok": True})
     monkeypatch.setitem(sys.modules, dispatcher.__name__, dispatcher)
@@ -174,7 +186,7 @@ def native_http(monkeypatch, request_factory):
             else request_factory(tool.backend_path, args, tool.backend_method)
         )
         if not unified and request.method == "GET":
-            args = request.GET.dict()
+            args = tool.standalone_query_args(request.GET)
         return handle(NS(_report_mcp_metric=Mock()), request, tool, args, unified=unified), request
 
     return call
@@ -319,12 +331,37 @@ def test_mcp_resource_without_serializer_still_passes_through(validated_log_reso
     assert validated_log_resource.resource().validate_request_data(args) is args
 
 
+def test_registry_safe_loaders_preserve_catalog_and_all_tool_contracts(monkeypatch):
+    actual = registry.load_tool_registry()
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    fallback = registry.load_tool_registry()
+    assert actual.catalog_version == fallback.catalog_version
+    assert actual.list() == fallback.list()
+
+
+def test_concurrent_first_queries_share_one_registry_build(monkeypatch):
+    start = Barrier(4)
+    load = Mock(wraps=registry.load_tool_registry)
+    monkeypatch.setattr(registry, "load_tool_registry", load)
+
+    def query():
+        start.wait(timeout=10)
+        return registry.get_tool_registry()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(query) for _ in range(4)]
+        catalogs = [future.result(timeout=15) for future in futures]
+    assert all(catalog is catalogs[0] for catalog in catalogs)
+    load.assert_called_once_with(native_tools=registry.native_tool_names())
+
+
 def test_catalog_defaults_and_opt_in_change_version(monkeypatch):
     native = registry.get_tool_registry()
     tool = native.get("search_logs")
-    assert len(native) == 100
-    assert sum(bool(tool.native_permission) for tool in native.list()) == 92
+    assert len(native) == 156
+    assert sum(bool(tool.native_permission) for tool in native.list()) == 148
     assert native.get("llm_mcp_search_spans").native_permission["resource_type"] == "apm_application"
+    assert native.get("search_rum_records").native_permission["resource_type"] == "rum_application"
     assert {
         tool.name for tool in native.list() if not tool.permission_exempt and tool.category != "recording_rule"
     } == set(registry.NATIVE_PERMISSIONS)
@@ -347,7 +384,7 @@ def test_catalog_defaults_and_opt_in_change_version(monkeypatch):
         "resource_type": "space",
         "resource_arg": "bk_biz_id",
     }
-    assert all(not item.native_permission for item in legacy.list())
+    assert {tool.name for tool in legacy.list() if tool.native_permission} == set(registry.NATIVE_ONLY_PERMISSIONS)
 
 
 def test_tools_with_mcp_fallback_have_reviewed_native_permissions():
@@ -362,6 +399,7 @@ def test_tools_with_mcp_fallback_have_reviewed_native_permissions():
         (
             "list_time_series_groups",
             "list_time_series_metrics",
+            "find_metrics",
             "execute_range_query",
             "execute_sql_query",
             "find_relations",
@@ -383,7 +421,13 @@ def test_tools_with_mcp_fallback_have_reviewed_native_permissions():
         "index_set_id",
     )
     add(
-        ("list_index_sets", "list_log_scenes", "list_scene_dimension_values", "get_scene_log_fields"),
+        (
+            "list_index_sets",
+            "find_index_sets",
+            "list_log_scenes",
+            "list_scene_dimension_values",
+            "get_scene_log_fields",
+        ),
         "view_business_v2",
         "bk_log_search",
     )
@@ -391,15 +435,18 @@ def test_tools_with_mcp_fallback_have_reviewed_native_permissions():
     add(alert_tools - {"get_strategy_detail"}, "view_event_v2")
     add(("get_strategy_detail",), "view_rule_v2")
     add(("list_events", "get_event_view_config", "search_event_log"), "explore_metric_v2")
-    add(("list_apm_applications", "get_profile_application_service"), "view_business_v2")
+    add(("list_apm_applications", "find_apm_applications", "get_profile_application_service"), "view_business_v2")
     add(
         {tool.name for tool in catalog.list(category="apm")}
-        - {"list_apm_applications", "get_profile_application_service"},
+        - {"list_apm_applications", "find_apm_applications", "get_profile_application_service"}
+        - set(registry.ACTIVE_PROFILING_TOOL_NAMES),
         "view_apm_application_v2",
         resource_type="apm_application",
         resource_arg="app_name",
     )
-    add(("get_dashboard_tree_list",), "view_dashboard_v2")
+    # Active profiling follows the Profiling page: business access for both queries and collection.
+    add(registry.ACTIVE_PROFILING_TOOL_NAMES, "view_business_v2")
+    add(("get_dashboard_tree_list", "get_dashboard_variable_value"), "view_dashboard_v2")
     add(
         ("get_dashboard_detail_by_uid",),
         "view_single_dashboard",
@@ -421,9 +468,11 @@ def test_tools_with_mcp_fallback_have_reviewed_native_permissions():
     add(
         (
             "list_log_collectors",
+            "find_log_collectors",
             "get_log_collector",
             "get_log_index_set",
             "list_third_party_es_clusters",
+            "list_log_storage_clusters",
             "list_result_tables",
             "list_log_index_set_groups",
         ),
@@ -457,6 +506,7 @@ def test_tools_with_mcp_fallback_have_reviewed_native_permissions():
     add(
         (
             "update_log_collector_clean_config",
+            "update_log_collector_storage",
             "fast_create_log_collector",
             "create_custom_report",
             "create_bkdata_index_set",
@@ -471,6 +521,65 @@ def test_tools_with_mcp_fallback_have_reviewed_native_permissions():
     add(("search_log_extract_files",), "view_business_v2", "bk_log_search")
     add(("create_log_extract_task",), "create_client_log_task", "bk_log_search")
     add(("get_log_extract_download_url",), "download_client_log", "bk_log_search")
+    add(
+        (
+            "list_uptime_check_nodes",
+            "list_uptime_check_tasks",
+            "get_uptime_check_task",
+            "get_uptime_check_task_metrics",
+            "get_uptime_check_task_status",
+            "list_uptime_check_groups",
+        ),
+        "view_synthetic_v2",
+    )
+    add(
+        (
+            "run_uptime_check_test",
+            "add_uptime_check_task",
+            "update_uptime_check_task",
+            "apply_uptime_check_task",
+            "toggle_uptime_check_task",
+            "clone_uptime_check_task",
+            "remove_uptime_check_task",
+        ),
+        "manage_synthetic_v2",
+    )
+    add(("list_metric_collector_plugins", "get_metric_collector_plugin"), "view_plugin_v2")
+    add(
+        (
+            "list_metric_collectors",
+            "get_metric_collector",
+            "get_metric_collector_status",
+            "get_metric_collector_log",
+        ),
+        "view_collection_v2",
+    )
+    add(
+        (
+            "create_metric_collector",
+            "update_metric_collector",
+            "toggle_metric_collector",
+            "retry_metric_collector",
+            "clone_metric_collector",
+            "delete_metric_collector",
+        ),
+        "manage_collection_v2",
+    )
+    add(("list_rum_applications",), "view_business_v2")
+    add(
+        (
+            "list_rum_fields",
+            "search_rum_records",
+            "get_rum_record_detail",
+            "get_rum_timeline",
+            "get_rum_time_series",
+            "get_rum_statistics",
+            "get_rum_fields_topk",
+        ),
+        "view_rum_application_v2",
+        resource_type="rum_application",
+        resource_arg="app_name",
+    )
 
     # RecordingRule directly uses its business view/manage actions and has no second permission fallback.
     protected_tools = {
@@ -491,7 +600,37 @@ def test_tools_with_mcp_fallback_have_reviewed_native_permissions():
     } == expected
 
 
-@pytest.mark.parametrize("tool_name", sorted(registry.NATIVE_PERMISSIONS))
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize("tool_name", sorted(registry.NATIVE_ONLY_PERMISSIONS))
+def test_rum_uses_only_existing_api_permission(monkeypatch, request_factory, io, tool_name, enabled, allowed):
+    monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", [tool_name] if enabled else [])
+    tool = registry.get_tool_registry().get(tool_name)
+    assert tool.permission_payload()["mode"] == "native_only"
+    assert not tool.legacy_action_ids
+    context = {}
+    if tool_name == "list_rum_applications":
+        expected = ("view_business_v2", "space", "2")
+    else:
+        expected = ("view_rum_application_v2", "rum_application", "2001")
+        context["app_name"] = "demo"
+        monkeypatch.setattr(
+            auth, "_rum_application_resource", lambda *_args: Resource("bk_monitorv3", "rum_application", "2001", {})
+        )
+    io.monitor.iam_client.is_allowed.side_effect = None
+    io.monitor.iam_client.is_allowed.return_value = allowed
+    result = auth.permission_state(tool, request_factory(), 2, context, include_apply_guide=True)
+    assert result["authorized"] is allowed
+    assert result["legacy_authorized"] is None
+    assert "fallback_permission" not in result
+    io.monitor.iam_client.is_allowed.assert_called_once()
+    query = io.monitor.iam_client.is_allowed.call_args.args[0]
+    assert (query.action.id, query.resources[0].type, query.resources[0].id) == expected
+
+
+@pytest.mark.parametrize(
+    "tool_name", sorted(registry.NATIVE_PERMISSIONS.keys() - registry.NATIVE_ONLY_PERMISSIONS.keys())
+)
 @pytest.mark.parametrize(
     "legacy_result,native_allowed",
     [(True, False), (False, True), (False, False), ("error", True)],
@@ -633,6 +772,7 @@ def test_field_analyze_publishes_both_conditional_prerequisite_chains(monkeypatc
         ("get_index_set_fields", ["bk_biz_id", "index_set_id"]),
         ("search_event_log", ["bk_biz_id"]),
         ("query_graph_profile", ["bk_biz_id", "app_name"]),
+        ("export_profile_pprof", ["bk_biz_id"]),
     ],
 )
 def test_tool_summaries_preserve_required_context(monkeypatch, native_enabled, tool_name, native_context):
@@ -641,6 +781,12 @@ def test_tool_summaries_preserve_required_context(monkeypatch, native_enabled, t
     tool = registry.get_tool_registry().get(tool_name)
 
     assert tool.summary()["required_context"] == (native_context if native_enabled else ["bk_biz_id"])
+
+
+def test_profile_pprof_export_native_permission_matches_query_scope():
+    tool = registry.get_tool_registry().get("export_profile_pprof")
+    assert tool.resolve_native_permission({"app_name": "demo"})["action_id"] == "view_apm_application_v2"
+    assert tool.resolve_native_permission({"global_query": True})["action_id"] == "view_business_v2"
 
 
 @pytest.mark.parametrize("tool_name", ["search_logs", "analyze_field"])
@@ -918,7 +1064,7 @@ def test_instance_native_permissions_remain_unresolved_without_the_instance(requ
 def test_sql_scope_is_validated_before_iam(monkeypatch, request_factory, io):
     scope = Mock(side_effect=ValidationError({"table_id": "foreign table"}))
     metrics_module = ModuleType("kernel_api.resource.metrics")
-    metrics_module.ensure_time_series_table_belongs_to_biz = scope
+    metrics_module.ensure_bkbase_result_table_belongs_to_biz = scope
     metrics_module.ensure_sql_reads_declared_table = Mock()
     monkeypatch.setitem(sys.modules, metrics_module.__name__, metrics_module)
     args = {
@@ -932,7 +1078,7 @@ def test_sql_scope_is_validated_before_iam(monkeypatch, request_factory, io):
     with pytest.raises(ValidationError, match="foreign table"):
         auth.execute_native_tool(registry.get_tool_registry().get("execute_sql_query"), args, request_factory())
 
-    scope.assert_called_once_with(2, "other.table", allow_platform=False)
+    scope.assert_called_once_with(2, "other.table")
     io.monitor.iam_client.is_allowed.assert_not_called()
     io.dispatch.assert_not_called()
 
@@ -969,6 +1115,76 @@ def test_sql_query_only_reads_the_declared_single_table():
     ):
         with pytest.raises(ValidationError):
             validate(statement, "db.table")
+
+
+@pytest.fixture
+def bkbase_table_lookup(monkeypatch):
+    from requests.exceptions import RequestException
+
+    from core.errors.api import BKAPIError
+
+    get_table = Mock()
+    new_client = Mock(side_effect=lambda: NS(request=get_table))
+    api_module = ModuleType("api.bkdata.default")
+    api_module.GetResultTableResource = new_client
+    monkeypatch.setitem(sys.modules, api_module.__name__, api_module)
+    tenant = Mock(return_value="synthetic-tenant")
+    validate = source_method(
+        "kernel_api/resource/metrics.py",
+        "ensure_bkbase_result_table_belongs_to_biz",
+        re=re,
+        serializers=serializers,
+        get_request_tenant_id=tenant,
+        BKAPIError=BKAPIError,
+        RequestException=RequestException,
+    )
+    return NS(validate=validate, new_client=new_client, get_table=get_table, tenant=tenant)
+
+
+def test_bkbase_result_table_lookup_uses_request_local_client_for_each_tenant(bkbase_table_lookup):
+    scope = bkbase_table_lookup
+    scope.get_table.return_value = {"result_table_id": "2_synthetic", "bk_biz_id": "2"}
+    scope.tenant.side_effect = ["tenant-a", "tenant-b"]
+
+    scope.validate(2, "2_synthetic")
+    scope.validate(2, "2_synthetic")
+
+    assert scope.new_client.call_count == 2
+    assert [call.kwargs["bk_tenant_id"] for call in scope.get_table.call_args_list] == ["tenant-a", "tenant-b"]
+
+
+@pytest.mark.parametrize(
+    "info,error,message",
+    [
+        ({}, ValidationError, "does not exist"),
+        ({"result_table_id": "2_synthetic", "bk_biz_id": 3}, ValidationError, "does not belong"),
+        ({"result_table_id": "other", "bk_biz_id": 2}, ValidationError, "does not belong"),
+        ({"result_table_id": "2_synthetic"}, ValidationError, "does not belong"),
+        ({"result_table_id": "2_synthetic", "bk_biz_id": True}, ValidationError, "does not belong"),
+        (None, auth.AuthorizationUnavailable, "metadata is unavailable"),
+    ],
+)
+def test_bkbase_result_table_rejects_missing_or_inconsistent_metadata(bkbase_table_lookup, info, error, message):
+    bkbase_table_lookup.get_table.return_value = info
+    with pytest.raises(error, match=message):
+        bkbase_table_lookup.validate(2, "2_synthetic")
+
+
+def test_bkbase_result_table_rejects_invalid_params_before_lookup(bkbase_table_lookup):
+    with pytest.raises(ValidationError, match="Invalid BkBase result table ID"):
+        bkbase_table_lookup.validate(2, "invalid table")
+    with pytest.raises(ValidationError, match="positive BkBase business ID"):
+        bkbase_table_lookup.validate(-1, "2_synthetic")
+    bkbase_table_lookup.get_table.assert_not_called()
+
+
+def test_bkbase_result_table_fails_closed_when_metadata_is_unavailable(bkbase_table_lookup):
+    from requests.exceptions import Timeout
+
+    bkbase_table_lookup.get_table.side_effect = Timeout
+    with pytest.raises(auth.AuthorizationUnavailable, match="metadata is unavailable") as error:
+        bkbase_table_lookup.validate(2, "2_synthetic")
+    assert error.value.get_codes() == "bkbase_metadata_unavailable"
 
 
 def test_apm_and_dashboard_resources_are_resolved_inside_the_requested_business(monkeypatch):
@@ -1019,7 +1235,7 @@ def test_apm_and_dashboard_resources_are_resolved_inside_the_requested_business(
     dashboard_filter.assert_called_once_with(org_id=7, uid="dash-1", is_folder=0)
 
 
-def test_sql_native_scope_rejects_platform_tables(monkeypatch):
+def test_time_series_scope_checks_platform_fallback(monkeypatch):
     group = NS(bk_biz_id=9, bk_data_id=1001)
     groups = NS(objects=NS(filter=lambda **_kwargs: NS(first=lambda: group)))
     platform = Mock(return_value=True)
@@ -1085,7 +1301,7 @@ def test_public_tools_publish_executable_permission_and_confirmation_contracts()
     assert export.permission_payload()["action_id"] == "using_log_extract_mcp"
     assert export.permission_payload()["fallback_permission"]["system_id"] == "bk_log_search"
     assert export.permission_payload()["fallback_permission"]["action_id"] == "create_client_log_task"
-    assert export.requires_confirmation is True and export.forwards_confirmation is False
+    assert export.requires_confirmation is True and export.forwards_confirmation is True
     schema = dashboard.schema_payload(catalog.catalog_version)
     assert schema["execution"] == {
         "status": "executable",
@@ -1095,6 +1311,48 @@ def test_public_tools_publish_executable_permission_and_confirmation_contracts()
     assert schema["input_schema"]["properties"]["confirm"]["enum"] == [True]
     assert "confirm" in schema["input_schema"]["required"]
     assert "用户明确确认" in schema["guidelines"][0]
+
+
+def test_standalone_parameters_match_unified_validation():
+    """独立工具的参数不能依赖 Unified 在加载后补齐或隐藏。"""
+    catalog = registry.get_tool_registry()
+    checked = set()
+    for filenames in registry.SOURCE_FILES.values():
+        for filename in filenames:
+            document = yaml.safe_load((registry._catalog_root() / filename).read_bytes())
+            for path_item in document["paths"].values():
+                for operation in path_item.values():
+                    operation_id = operation.get("operationId")
+                    name = registry.PUBLIC_TOOL_NAMES.get(operation_id, operation_id)
+                    if name not in registry.CAPABILITIES:
+                        continue
+                    tool = catalog.get(name)
+                    checked.add(name)
+                    schema = registry._extract_input_schema(operation)
+                    # 旧告警接口保留由 Unified 从业务 ID 派生的兼容参数。
+                    for key in ("properties", "required"):
+                        fields = set(schema.get(key, ())).difference(tool.backend_derived_fields)
+                        assert fields == set(tool.input_schema.get(key, ())), (name, key)
+                    if tool.requires_confirmation or name in {"get_profile_label", "list_time_series_groups"}:
+                        assert operation["requestBody"]["required"] is True, name
+                    if tool.requires_confirmation:
+                        confirm = schema["properties"]["confirm"]
+                        assert confirm["type"] == "boolean" and confirm["enum"] == [True], name
+                        assert "default" not in confirm, name
+                    if name == "list_time_series_groups":
+                        assert schema["properties"]["is_platform"]["enum"] == [False]
+    assert checked == set(catalog.names)
+
+
+@pytest.mark.parametrize(
+    "name", ["search_log_extract_files", "create_log_extract_task", "get_log_extract_download_url"]
+)
+def test_log_extract_forwards_only_explicit_boolean_confirmation(name):
+    tool = registry.get_tool_registry().get(name)
+    assert tool.requires_confirmation and tool.forwards_confirmation
+    args = tool.normalize_standalone_args({"confirm": "true"})
+    assert args["confirm"] == "true"
+    assert not Draft7Validator(tool.input_schema["properties"]["confirm"]).is_valid(args["confirm"])
 
 
 def test_public_schema_converts_openapi_nullable_to_json_schema_null():
@@ -1158,6 +1416,7 @@ def test_registry_rejects_unreviewed_mcp_source_file(tmp_path):
 def test_private_mcp_sources_are_not_part_of_tool_search():
     catalog = registry.get_tool_registry()
     assert registry.IGNORED_SOURCE_FILES == {
+        "ai_whale_mcp.yaml",
         "openclaw_recovering_mcp.yaml",
         "operation_mcp.yaml",
         "ops_mcp.yaml",
@@ -1167,6 +1426,13 @@ def test_private_mcp_sources_are_not_part_of_tool_search():
 
     assert get_mcp_permission_action_by_server_name("bk-monitor-prod-operation") == "using_operation_mcp"
     for tool_name in (
+        "whale_list_spaces",
+        "whale_get_duty_brief",
+        "whale_get_alert_evidence",
+        "whale_list_sessions",
+        "whale_get_session",
+        "whale_ask",
+        "whale_cancel_run",
         "search_openclaw_spans",
         "get_openclaw_trace_detail",
         "search_openclaw_logs",
@@ -1344,6 +1610,7 @@ def test_dynamic_configuration_round_trip_rebuilds_catalog(monkeypatch, redis_en
         redis_cache=redis,
         json=json,
         logger=logging.getLogger("test"),
+        kms=NS(enabled=lambda: False),
     )
     db = {}
     model = NS(get=lambda key, default, **kwargs: db.get(key, default), set=lambda key, value: db.update({key: value}))
@@ -1375,7 +1642,7 @@ def test_dynamic_configuration_round_trip_rebuilds_catalog(monkeypatch, redis_en
     dynamic.MCP_NATIVE_PERMISSION_TOOLS = []
     rollback = registry.get_tool_registry()
     assert rollback.catalog_version == legacy.catalog_version
-    assert all(not tool.native_permission for tool in rollback.list())
+    assert {tool.name for tool in rollback.list() if tool.native_permission} == set(registry.NATIVE_ONLY_PERMISSIONS)
     assert "scene" in rollback.get("search_logs").input_schema["properties"]["target_type"]["enum"]
 
 
@@ -1908,12 +2175,18 @@ def test_execution_marker_is_restored_after_failure(request_factory, io):
     [
         ("search_logs", log_args()),
         ("execute_range_query", {"bk_biz_id": "2", "start_time": "1", "end_time": "2", "promql": "test_metric"}),
+        ("search_rum_records", {"bk_biz_id": "2", "app_name": "demo", "start_time": 1, "end_time": 2}),
         ("list_alerts", {"bk_biz_id": "2", "start_time": "1", "end_time": "2"}),
     ],
 )
 def test_standalone_and_unified_middleware_route_from_same_catalog(
     monkeypatch, request_factory, io, suffix, tool_name, args
 ):
+    if tool_name == "search_rum_records":
+        monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", [])
+        monkeypatch.setattr(
+            auth, "_rum_application_resource", lambda *_args: Resource("bk_monitorv3", "rum_application", "2001", {})
+        )
     for name in ("bkmonitor.iam", "bkmonitor.iam.action", "bkmonitor.iam.drf"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     legacy = Mock(side_effect=AssertionError("legacy permission must not be called"))
@@ -1955,7 +2228,8 @@ def test_standalone_and_unified_middleware_route_from_same_catalog(
     assert handle(middleware, aggregate, "alice") == {"ok": True}
     assert [call.args[1].name for call in delegate.call_args_list] == [tool_name, tool_name]
     assert delegate.call_args_list[1].kwargs["unified"] is True
-    assert io.iam.is_allowed.call_count + io.monitor.iam_client.is_allowed.call_count == 4
+    expected_checks = 2 if tool_name == "search_rum_records" else 4
+    assert io.iam.is_allowed.call_count + io.monitor.iam_client.is_allowed.call_count == expected_checks
     assert all(call.args == (tool_name, args) for call in io.dispatch.call_args_list)
     legacy.assert_not_called()
 
@@ -3103,6 +3377,7 @@ def test_global_exception_handlers_preserve_permission_state(handler_kind):
             "kernel_api/exceptions.py",
             "api_exception_handler",
             IGNORE_EXCEPTIONS=(ValidationError,),
+            CONFIGMAP_WRITE_ERRORS=CONFIGMAP_WRITE_ERRORS,
             logger=Mock(),
             six=six,
             failed=source_method("bkmonitor/utils/common_utils.py", "failed", ErrorDetails=ErrorDetails),
@@ -3124,6 +3399,7 @@ def test_api_exception_handler_marks_unified_failure_on_request():
         "kernel_api/exceptions.py",
         "api_exception_handler",
         IGNORE_EXCEPTIONS=(ValidationError,),
+        CONFIGMAP_WRITE_ERRORS=CONFIGMAP_WRITE_ERRORS,
         logger=Mock(),
         six=six,
         failed=source_method("bkmonitor/utils/common_utils.py", "failed", ErrorDetails=ErrorDetails),
@@ -3196,6 +3472,7 @@ def test_unified_resource_reuses_original_route_permission_native_first(request_
     perform = source_method(
         "kernel_api/resource/unified_mcp.py",
         "ExecuteToolResource.perform_request",
+        normalize_biz_id_arg=auth.normalize_biz_id_arg,
         get_tool_registry=registry.get_tool_registry,
         get_request=lambda **kwargs: request,
         execute_native_tool=auth.execute_native_tool,
@@ -3223,6 +3500,7 @@ def test_unified_resource_requires_and_routes_explicit_confirmation(request_fact
     perform = source_method(
         "kernel_api/resource/unified_mcp.py",
         "ExecuteToolResource.perform_request",
+        normalize_biz_id_arg=auth.normalize_biz_id_arg,
         get_tool_registry=registry.get_tool_registry,
         get_request=lambda **kwargs: request,
         Draft7Validator=Draft7Validator,
@@ -3252,6 +3530,7 @@ def test_unified_resource_preserves_exempt_space_discovery(request_factory):
     perform = source_method(
         "kernel_api/resource/unified_mcp.py",
         "ExecuteToolResource.perform_request",
+        normalize_biz_id_arg=auth.normalize_biz_id_arg,
         get_tool_registry=registry.get_tool_registry,
         get_request=lambda **kwargs: request,
         Draft7Validator=Draft7Validator,
@@ -3271,6 +3550,7 @@ def test_unified_resource_rejects_private_mcp_tool_as_unknown():
     perform = source_method(
         "kernel_api/resource/unified_mcp.py",
         "ExecuteToolResource.perform_request",
+        normalize_biz_id_arg=auth.normalize_biz_id_arg,
         get_tool_registry=registry.get_tool_registry,
         ValidationError=ValidationError,
     )
@@ -3286,6 +3566,7 @@ def test_unified_resource_cannot_reuse_legacy_checked_flag(request_factory, io):
     perform = source_method(
         "kernel_api/resource/unified_mcp.py",
         "ExecuteToolResource.perform_request",
+        normalize_biz_id_arg=auth.normalize_biz_id_arg,
         get_tool_registry=registry.get_tool_registry,
         Draft7Validator=Draft7Validator,
         ValidationError=ValidationError,
@@ -3370,6 +3651,8 @@ def direct_gateway(monkeypatch, request_factory, native_http, io):
         request = request_factory(
             path or tool.backend_path, args if args is not None else log_args(), method or tool.backend_method
         )
+        if not gateway:
+            del request.jwt
         if script_name:
             request.path = script_name.rstrip("/") + request.path
         if not marker:
@@ -3409,6 +3692,7 @@ def direct_gateway(monkeypatch, request_factory, native_http, io):
         perform = source_method(
             "kernel_api/resource/unified_mcp.py",
             "ExecuteToolResource.perform_request",
+            normalize_biz_id_arg=auth.normalize_biz_id_arg,
             get_tool_registry=registry.get_tool_registry,
             get_request=lambda **kw: request,
             Draft7Validator=Draft7Validator,
@@ -3428,6 +3712,7 @@ def direct_gateway(monkeypatch, request_factory, native_http, io):
             auth=NS(authenticate=lambda **kw: user),
             is_match_api_token=ordinary,
             get_admin_username=lambda *a: "admin",
+            get_backend_username=lambda **kw: "admin",
             **common,
         )
         middleware = NS(
@@ -3449,6 +3734,95 @@ def direct_gateway(monkeypatch, request_factory, native_http, io):
         return response, request, permission, ordinary
 
     return run
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(
+    "filters,status",
+    [
+        ({}, 200),
+        ({"log_access_type": ["linux"]}, 200),
+        ({"log_access_type": ["linux", "bkdata"]}, 200),
+        ({"log_access_type": ["unknown"]}, 400),
+        ({"unknown_parameter": "value"}, 400),
+    ],
+)
+def test_direct_collector_query_retains_declared_array_values(monkeypatch, direct_gateway, io, native, filters, status):
+    name = "list_log_collectors"
+    monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", [name] if native else [])
+    io.monitor.iam_client.is_allowed.side_effect = None
+    io.monitor.iam_client.is_allowed.return_value = True
+
+    response, _, _, ordinary = direct_gateway(name, {"bk_biz_id": "2", **filters})
+
+    assert response.status_code == status
+    ordinary.assert_not_called()
+    if status == 200:
+        io.dispatch.assert_called_once_with(name, {"bk_biz_id": "2", **filters})
+    else:
+        io.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("owner,status", [(2, 200), (3, 400)])
+def test_direct_sql_checks_bkbase_ownership(
+    monkeypatch, direct_gateway, io, bkbase_table_lookup, native, owner, status
+):
+    import sqlparse
+    from sqlparse import sql as sql_nodes
+    from sqlparse import tokens as sql_tokens
+
+    name = "execute_sql_query"
+    table_id = "synthetic.result_table"
+    monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", [name] if native else [])
+    io.monitor.iam_client.is_allowed.side_effect = None
+    io.monitor.iam_client.is_allowed.return_value = True
+    bkbase_table_lookup.get_table.return_value = {"result_table_id": table_id, "bk_biz_id": owner}
+    guard = source_method(
+        "kernel_api/resource/metrics.py",
+        "ensure_sql_reads_declared_table",
+        sqlparse=sqlparse,
+        sql_nodes=sql_nodes,
+        sql_tokens=sql_tokens,
+        serializers=serializers,
+    )
+    metrics_module = ModuleType("kernel_api.resource.metrics")
+    metrics_module.ensure_bkbase_result_table_belongs_to_biz = bkbase_table_lookup.validate
+    metrics_module.ensure_sql_reads_declared_table = guard
+    monkeypatch.setitem(sys.modules, metrics_module.__name__, metrics_module)
+    sql_resource = Mock(return_value=NS(request=Mock(return_value={"list": []})))
+    execute = source_method(
+        "kernel_api/unified_mcp/dispatcher.py",
+        "_bkbase_sql",
+        ensure_bkbase_result_table_belongs_to_biz=bkbase_table_lookup.validate,
+        ensure_sql_reads_declared_table=guard,
+        ExecuteSQLQueryResource=sql_resource,
+    )
+    io.dispatch.side_effect = lambda _, args: execute(args)
+    args = {
+        "bk_biz_id": "2",
+        "table_id": table_id,
+        "sql": "SELECT * FROM synthetic.result_table",
+        "start_time": "1710000000000",
+        "end_time": "1710000060000",
+    }
+    response, _, _, ordinary = direct_gateway(name, args, bearer=True)
+    assert response.status_code == status, response.content
+    ordinary.assert_not_called()
+    if status == 200:
+        sql_resource.assert_called_once_with()
+    else:
+        sql_resource.assert_not_called()
+
+
+def test_sql_catalog_describes_bkbase_discovery_limit():
+    catalog = registry.get_tool_registry()
+    schema = catalog.get("execute_sql_query").schema_payload(catalog.catalog_version)
+
+    assert schema["permission"]["fallback_permission"]["target_kind"] == "bkbase_result_table"
+    assert schema["prerequisites"][0]["tool"] == "list_result_tables"
+    assert "scenario_id=bkdata" in schema["prerequisites"][0]["condition"]
+    assert any("ES" in guideline and "关联空间" in guideline for guideline in schema["guidelines"])
 
 
 @pytest.mark.parametrize("marker", [False, True])
@@ -3673,10 +4047,60 @@ def test_direct_readonly_route_uses_registered_aliases(suffix):
     assert registry.resolve_readonly_tool("POST", tool.backend_path.rstrip("/") + suffix) is tool
 
 
-def test_direct_legacy_checks_additional_actions(monkeypatch, direct_gateway, io):
+@pytest.mark.parametrize("identity", [{"verified": False}, {"valid_jwt": False}, {"gateway": False}])
+def test_direct_profile_export_requires_verified_gateway_user(direct_gateway, io, identity):
+    response, _, _, ordinary = direct_gateway("export_profile_pprof", spoof_headers=True, **identity)
+    assert response.status_code == 403
+    io.dispatch.assert_not_called()
+    ordinary.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "native_enabled,mcp_allowed,native_allowed,status",
+    [
+        (False, True, False, 200),
+        (False, False, True, 403),
+        (True, True, False, 200),
+        (True, False, True, 200),
+        (True, False, False, 403),
+    ],
+)
+def test_profile_export_personal_token_uses_the_configured_permissions(
+    monkeypatch, direct_gateway, io, native_enabled, mcp_allowed, native_allowed, status
+):
+    monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", ["export_profile_pprof"] if native_enabled else [])
+    io.monitor.iam_client.is_allowed.side_effect = lambda query: {
+        "using_apm_mcp": mcp_allowed,
+        "view_business_v2": native_allowed,
+    }[query.action.id]
+    args = {
+        "bk_biz_id": "2",
+        "global_query": True,
+        "profile_id": "synthetic-profile",
+        "start_time": 1710000000,
+        "end_time": 1710000060,
+        "confirm": True,
+    }
+
+    response, _, _, ordinary = direct_gateway("export_profile_pprof", args, marker=True, bearer=True)
+
+    assert response.status_code == status
+    expected_actions = ["using_apm_mcp"]
+    if native_enabled and not mcp_allowed:
+        expected_actions.append("view_business_v2")
+    assert [call.args[0].action.id for call in io.monitor.iam_client.is_allowed.call_args_list] == expected_actions
+    ordinary.assert_not_called()
+    if status == 200:
+        io.dispatch.assert_called_once_with("export_profile_pprof", args)
+    else:
+        io.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("tool_name", ["list_log_collectors", "find_log_collectors"])
+def test_direct_legacy_checks_additional_actions(monkeypatch, direct_gateway, io, tool_name):
     monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", [])
     io.monitor.iam_client.is_allowed.side_effect = lambda query: query.action.id == "using_log_collection_mcp"
-    response, _, permission, _ = direct_gateway("list_log_collectors", {"bk_biz_id": "2"})
+    response, _, permission, _ = direct_gateway(tool_name, {"bk_biz_id": "2", "keyword": "demo"})
     assert response.status_code == 403
     assert [c.args[1] for c in permission.is_allowed_by_biz.call_args_list] == [
         "using_log_collection_mcp",
@@ -3858,6 +4282,7 @@ MIGRATED_READ_ARGS = {
     "search_spaces": {"space_name": "demo"},
     "get_dashboard_tree_list": {"bk_biz_id": "2"},
     "get_dashboard_detail_by_uid": {"bk_biz_id": "2", "dashboard_uid": "dash-1"},
+    "get_dashboard_variable_value": {"bk_biz_id": "2", "type": "collect", "scenario": "os", "params": {}},
     "list_apm_services": {"bk_biz_id": "2", "app_name": "demo"},
     "calculate_by_range": {
         "bk_biz_id": "2",
@@ -4112,6 +4537,7 @@ def test_mcp_read_viewset_registers_only_the_shared_read_resources():
         ListSpacesResource="spaces",
         GetDirectoryTree="dashboard-tree",
         GetDashboardDetail="dashboard-detail",
+        GetDashboardVariableValueResource="dashboard-variable",
         ServiceListResource="apm-services",
         CalculateByRangeResource="apm-calculation",
         LLMListTracesResource="llm-traces",
@@ -4128,6 +4554,7 @@ def test_mcp_read_viewset_registers_only_the_shared_read_resources():
         "spaces",
         "dashboard-tree",
         "dashboard-detail",
+        "dashboard-variable",
         "apm-services",
         "apm-calculation",
         "llm-traces",
@@ -4234,8 +4661,13 @@ def test_mcp_read_routes_resolve_through_real_drf_router():
         ListSpacesResource=Resource,
         GetDirectoryTree=Resource,
         GetDashboardDetail=Resource,
+        GetDashboardVariableValueResource=Resource,
         ServiceListResource=Resource,
         CalculateByRangeResource=Resource,
+        LLMListTracesResource=Resource,
+        LLMListFlowsResource=Resource,
+        LLMListSpansResource=Resource,
+        LLMCalculateByRangeResource=Resource,
     )
     endpoint.generate_endpoint()
     basename = source_method(
@@ -4307,3 +4739,554 @@ def test_other_mcp_formats_cannot_select_application_authorization(direct_gatewa
     )
     assert response.status_code == 403
     ordinary.assert_not_called()
+
+
+# ---- Profiling 主动采集：按 MCP 工具开发流程验收权限与资源归属 ----
+
+ACTIVE_PROFILING_SCHEDULED_AT = 1800000000000
+# 列表工具的最小参数，时间跨度在 MCP 上限内
+ACTIVE_PROFILING_LIST_ARGS = {"start_time": 1800000000, "end_time": 1800003600}
+ACTIVE_PROFILING_ARGS = {
+    "get_active_profiling_execution": {
+        "bk_biz_id": "2",
+        "schedule_type": "immediate",
+        "scheduled_at": ACTIVE_PROFILING_SCHEDULED_AT,
+    },
+    "switch_active_profiling_plan": {"bk_biz_id": "2", "task_id": 7, "enabled": False, "confirm": True},
+    "start_active_profiling": {"bk_biz_id": "2", "collection_type": "go_cpu", "ips": ["127.0.0.1"], "confirm": True},
+    "update_active_profiling_execution_name": {
+        "bk_biz_id": "2",
+        "schedule_type": "immediate",
+        "scheduled_at": ACTIVE_PROFILING_SCHEDULED_AT,
+        "task_name": "renamed",
+        "confirm": True,
+    },
+    "export_active_profiling_result": {
+        "bk_biz_id": "2",
+        "schedule_type": "immediate",
+        "scheduled_at": ACTIVE_PROFILING_SCHEDULED_AT,
+        "bk_host_id": 1,
+        "confirm": True,
+    },
+}
+# 换成其他业务的执行、计划和主机
+ACTIVE_PROFILING_FOREIGN_ARGS = {
+    "get_active_profiling_execution": {"scheduled_at": ACTIVE_PROFILING_SCHEDULED_AT + 1},
+    "switch_active_profiling_plan": {"task_id": 8},
+    "start_active_profiling": {"ips": ["127.0.1.11"]},
+    "export_active_profiling_result": {"scheduled_at": ACTIVE_PROFILING_SCHEDULED_AT + 1},
+    "update_active_profiling_execution_name": {"scheduled_at": ACTIVE_PROFILING_SCHEDULED_AT + 1},
+}
+
+
+@pytest.fixture
+def active_profiling_scope(monkeypatch):
+    """业务 2 只有一次立即执行、计划 7 与主机 127.0.0.1；归属校验走真实代码，页面接口与 CMDB 换成桩"""
+    from kernel_api.resource import apm as facade
+
+    lookups = NS(executions=[], plans=[], hosts=[])
+
+    def list_executions(_self, bk_biz_id, start_time, end_time, filters=None, **_kwargs):
+        lookups.executions.append(bk_biz_id)
+        owned = bk_biz_id == 2 and start_time <= ACTIVE_PROFILING_SCHEDULED_AT <= end_time
+        return {"data": [{"scheduled_at": ACTIVE_PROFILING_SCHEDULED_AT}] if owned else []}
+
+    def list_tasks(_self, bk_biz_id, **_kwargs):
+        lookups.plans.append(bk_biz_id)
+        return {"data": [{"task_id": 7}] if bk_biz_id == 2 else [], "total": 1}
+
+    def list_biz_hosts_topo(params):
+        # 与门面一致按 IP 批量查询 CMDB 原始主机记录
+        lookups.hosts.append(params["bk_biz_id"])
+        ips = {value for rule in params["host_property_filter"]["rules"] for value in rule["value"]}
+        owned = params["bk_biz_id"] == 2 and "127.0.0.1" in ips
+        host = {"bk_host_id": 1, "bk_host_innerip": "127.0.0.1", "bk_host_innerip_v6": "", "bk_cloud_id": 0}
+        info = [{"host": host, "topo": []}] if owned else []
+        return {"count": len(info), "info": info}
+
+    monkeypatch.setattr(facade.active_collection.ListExecutionsResource, "request", list_executions)
+    monkeypatch.setattr(facade.active_collection.ListTasksResource, "request", list_tasks)
+    monkeypatch.setattr(
+        facade.active_collection.ActiveProfilingMetaConfigResource, "_is_enabled", staticmethod(lambda bk_biz_id: True)
+    )
+    monkeypatch.setattr(facade, "api", NS(cmdb=NS(get_host_by_id=Mock(return_value=[]))))
+    monkeypatch.setattr(facade, "cmdb_client", NS(list_biz_hosts_topo=list_biz_hosts_topo))
+    return lookups
+
+
+@pytest.mark.parametrize("tool_name", sorted(ACTIVE_PROFILING_ARGS))
+@pytest.mark.parametrize("legacy_allowed", [True, False])
+def test_active_profiling_owned_resources_are_authorized_mcp_first(
+    active_profiling_scope, request_factory, io, tool_name, legacy_allowed
+):
+    """有权限时能操作本业务资源：先查工具的 MCP 动作（查询为 using_apm_mcp，采集为 using_profiling_collect_mcp），
+    只有明确拒绝才查原 SaaS 动作 view_business_v2"""
+    tool = registry.get_tool_registry().get(tool_name)
+    assert tool.iam_action == (
+        "using_profiling_collect_mcp" if tool.requires_confirmation and tool.risk == "mutation" else "using_apm_mcp"
+    )
+    io.monitor.iam_client.is_allowed.side_effect = lambda query: (
+        legacy_allowed if query.action.id == tool.iam_action else True
+    )
+    args = ACTIVE_PROFILING_ARGS[tool_name]
+
+    assert auth.execute_native_tool(tool, args, request_factory()) == {"ok": True}
+
+    actions = [call.args[0].action.id for call in io.monitor.iam_client.is_allowed.call_args_list]
+    assert actions == ([tool.iam_action] if legacy_allowed else [tool.iam_action, "view_business_v2"])
+    assert {call.args[0].resources[0].id for call in io.monitor.iam_client.is_allowed.call_args_list} == {"2"}
+    expected = dict(args)
+    if tool.requires_confirmation and not tool.forwards_confirmation:
+        expected.pop("confirm")
+    io.dispatch.assert_called_once_with(tool_name, expected)
+
+
+@pytest.mark.parametrize("tool_name", sorted(ACTIVE_PROFILING_ARGS))
+def test_active_profiling_foreign_resources_are_rejected_before_iam(
+    active_profiling_scope, request_factory, io, tool_name
+):
+    """换成其他业务的执行、计划或主机：即使 IAM 全部放行，也在查 IAM 前拒绝"""
+    io.monitor.iam_client.is_allowed.side_effect = lambda query: True
+    tool = registry.get_tool_registry().get(tool_name)
+    args = {**ACTIVE_PROFILING_ARGS[tool_name], **ACTIVE_PROFILING_FOREIGN_ARGS[tool_name]}
+
+    with pytest.raises(ValidationError):
+        auth.execute_native_tool(tool, args, request_factory())
+    io.monitor.iam_client.is_allowed.assert_not_called()
+    io.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("unified", [False, True])
+def test_active_profiling_http_status_for_owned_and_foreign_execution(active_profiling_scope, native_http, io, unified):
+    tool = registry.get_tool_registry().get("get_active_profiling_execution")
+    args = ACTIVE_PROFILING_ARGS["get_active_profiling_execution"]
+
+    response, _request = native_http(tool, args, unified)
+    assert response.status_code == 200
+
+    response, _request = native_http(tool, {**args, **ACTIVE_PROFILING_FOREIGN_ARGS[tool.name]}, unified)
+    assert response.status_code == 400
+    io.dispatch.assert_called_once()
+
+
+@pytest.mark.parametrize("tool_name", sorted(ACTIVE_PROFILING_ARGS))
+@pytest.mark.parametrize(
+    "case", ["unverified_identity", "missing_tenant", "iam_error", "ownership_lookup_error", "denied"]
+)
+def test_active_profiling_identity_and_permission_errors_return_no_data(
+    monkeypatch, active_profiling_scope, request_factory, io, tool_name, case
+):
+    """身份缺失、IAM 查询异常或资源归属查询异常都不能当作授权成功；两种权限都被拒绝时同样不执行"""
+    from kernel_api.resource import apm as facade
+
+    request = request_factory()
+    expected = {
+        "unverified_identity": PermissionDenied,
+        "missing_tenant": PermissionDenied,
+        "iam_error": auth.AuthorizationUnavailable,
+        "ownership_lookup_error": RuntimeError,
+        "denied": auth.MCPPermissionDenied,
+    }[case]
+    if case == "unverified_identity":
+        request.jwt.user["verified"] = False
+    if case == "missing_tenant":
+        request.user.tenant_id = ""
+    if case == "iam_error":
+        io.monitor.iam_client.is_allowed.side_effect = RuntimeError("private upstream details")
+    if case == "ownership_lookup_error":
+        unavailable = Mock(side_effect=RuntimeError("backend unavailable"))
+        monkeypatch.setattr(facade, "ensure_active_profiling_target_belongs_to_biz", unavailable)
+    if case == "denied":
+        io.monitor.iam_client.is_allowed.side_effect = lambda query: False
+
+    with pytest.raises(expected):
+        auth.execute_native_tool(registry.get_tool_registry().get(tool_name), ACTIVE_PROFILING_ARGS[tool_name], request)
+    io.dispatch.assert_not_called()
+    if case in {"unverified_identity", "missing_tenant", "ownership_lookup_error"}:
+        io.monitor.iam_client.is_allowed.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "tool_name", ["switch_active_profiling_plan", "start_active_profiling", "export_active_profiling_result"]
+)
+def test_active_profiling_writes_require_confirmation(active_profiling_scope, request_factory, io, tool_name):
+    args = {key: value for key, value in ACTIVE_PROFILING_ARGS[tool_name].items() if key != "confirm"}
+    with pytest.raises(ValidationError):
+        auth.execute_native_tool(registry.get_tool_registry().get(tool_name), args, request_factory())
+    io.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("native_enabled", [False, True])
+def test_direct_gateway_accepts_integer_biz_id_from_standalone_schema(monkeypatch, direct_gateway, io, native_enabled):
+    """standalone 网关 Schema 的 bk_biz_id 为整数，Unified 公共 Schema 为字符串：
+    未启用原生权限时也要先转成字符串，不能按 Unified Schema 直接拒掉整数"""
+    if not native_enabled:
+        monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", [])
+    io.monitor.iam_client.is_allowed.side_effect = None
+    io.monitor.iam_client.is_allowed.return_value = True
+
+    response, request, permission, ordinary = direct_gateway(
+        tool_name="get_active_profiling_config", args={"bk_biz_id": 2}
+    )
+
+    assert response.status_code == 200, response.content
+    io.dispatch.assert_called_once_with("get_active_profiling_config", {"bk_biz_id": "2"})
+
+
+def test_unified_resource_without_native_permission_accepts_integer_biz_id(monkeypatch, request_factory, io):
+    """unified.execute_tool 未启用原生权限的分支与原生分支一致：整数 bk_biz_id 转为字符串，bool 仍按 Schema 拒绝"""
+    monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", [])
+    request = request_factory()
+    request.unified_mcp_permission_checked = False
+    permission = Mock()
+    perform = source_method(
+        "kernel_api/resource/unified_mcp.py",
+        "ExecuteToolResource.perform_request",
+        normalize_biz_id_arg=auth.normalize_biz_id_arg,
+        get_tool_registry=registry.get_tool_registry,
+        get_request=lambda **kwargs: request,
+        Draft7Validator=Draft7Validator,
+        ValidationError=ValidationError,
+        get_permission_client=lambda: permission,
+        execute_native_tool=auth.execute_native_tool,
+        dispatch_tool=io.dispatch,
+    )
+
+    perform(
+        NS(),
+        {
+            "tool_name": "search_active_profiling_executions",
+            "tool_args": {**ACTIVE_PROFILING_LIST_ARGS, "bk_biz_id": 2},
+        },
+    )
+
+    io.dispatch.assert_called_once_with(
+        "search_active_profiling_executions", {**ACTIVE_PROFILING_LIST_ARGS, "bk_biz_id": "2"}
+    )
+    permission.is_allowed_by_biz.assert_called_once_with(2, "using_apm_mcp", raise_exception=True)
+
+    io.dispatch.reset_mock()
+    # 只转换整数：bool、None、浮点数与容器在 Schema 阶段直接报类型错误，不会被转成 "None"、"2.0" 再往下走
+    for value in (True, None, 2.0, [2], {}):
+        with pytest.raises(ValidationError) as error:
+            perform(
+                NS(),
+                {
+                    "tool_name": "search_active_profiling_executions",
+                    "tool_args": {**ACTIVE_PROFILING_LIST_ARGS, "bk_biz_id": value},
+                },
+            )
+        assert "is not of type 'string'" in str(error.value.detail["tool_args.bk_biz_id"]), value
+    io.dispatch.assert_not_called()
+
+
+def test_normalize_biz_id_arg_only_converts_integers():
+    assert auth.normalize_biz_id_arg({"bk_biz_id": 2}) == {"bk_biz_id": "2"}
+    assert auth.normalize_biz_id_arg({"bk_biz_id": "2"}) == {"bk_biz_id": "2"}
+    assert auth.normalize_biz_id_arg({}) == {}
+    for value in (True, None, 2.0, [2], {}):
+        assert auth.normalize_biz_id_arg({"bk_biz_id": value}) == {"bk_biz_id": value}
+
+
+def test_active_profiling_status_filter_is_an_array_in_unified_schema():
+    """执行状态筛选与后端序列化器一致为数组：Unified 按 Schema 校验时接受数组、拒绝单值"""
+    tool = registry.get_tool_registry().get("search_active_profiling_host_executions")
+    validator = Draft7Validator(tool.input_schema)
+    base = {**ACTIVE_PROFILING_LIST_ARGS, "bk_biz_id": "2"}
+
+    assert not list(validator.iter_errors({**base, "filters": {"status": ["succeed", "failed"]}}))
+    assert list(validator.iter_errors({**base, "filters": {"status": "succeed"}}))
+
+
+def test_config_policy_is_closed_and_independent_of_optional_native_fallback(monkeypatch):
+    from kernel_api.unified_mcp.config import config_tool, resolve_config_tool
+
+    monkeypatch.setattr(settings, "MCP_NATIVE_PERMISSION_TOOLS", [])
+    tools = registry.get_tool_registry().list()
+    changes = [tool for tool in tools if config_tool(tool)]
+    assert len(changes) == 42
+    for source in changes:
+        tool = resolve_config_tool(source.backend_path)
+        assert tool.name == source.name and not source.config_only
+        assert tool.native_only and not tool.legacy_action_ids
+        assert tool.permission_payload()["mode"] == "management"
+        assert not source.native_only
+        assert tool.config_only and tool.requires_confirmation and tool.risk == "mutation"
+        assert tool.input_schema["properties"]["confirm"]["enum"] == [True]
+        assert tool.native_permission["action_id"] == tool.iam_action
+        assert tool.iam_action.startswith("manage_") or tool.iam_action == "using_profiling_collect_mcp"
+    for name in ("run_uptime_check_test", "start_active_profiling", "search_logs", "create_log_extract_task"):
+        assert config_tool(registry.get_tool_registry().get(name)) is None
+    for path in ("/api/v4/ai_whale_mcp/whale_ask/", "/api/v4/unified_mcp/execute_tool/"):
+        assert resolve_config_tool(path) is None
+
+
+@pytest.mark.parametrize(
+    "name,fields,action,forward",
+    [
+        ("create_dashboard", {"configs": {"grafana/a.json": "{}"}}, "manage_dashboard_v2", False),
+        ("update_dashboard", {"configs": {"grafana/b.json": "{}"}}, "manage_dashboard_v2", False),
+        ("create_alarm_strategy", {"name": "sample", "scenario": "os"}, "manage_rule_v2", True),
+        ("delete_recording_rule", {"id": 3}, "manage_recording_rule_v2", True),
+        ("delete_metric_collector", {"id": 4}, "manage_collection_v2", True),
+        ("remove_uptime_check_task", {"task_id": 5}, "manage_synthetic_v2", True),
+    ],
+)
+@pytest.mark.parametrize("marker", [False, True])
+def test_config_user_requests_require_manage_action(direct_gateway, io, name, fields, action, forward, marker):
+    args = {"bk_biz_id": 2, "confirm": True, **fields}
+    io.monitor.iam_client.is_allowed.side_effect = lambda query: query.action.id != action
+    response, _, _, ordinary = direct_gateway(name, args, marker=marker, bearer=True)
+    assert response.status_code == 403
+    ordinary.assert_not_called()
+    io.dispatch.assert_not_called()
+    io.monitor.iam_client.is_allowed.side_effect = lambda query: query.action.id == action
+    response, request, _, ordinary = direct_gateway(name, args, marker=marker, missing_claim="app_code")
+    assert response.status_code == 200, response.content
+    assert request.biz_id == 2 and request.skip_check is False
+    expected = {"bk_biz_id": "2", **fields}
+    if forward:
+        expected["confirm"] = True
+    io.dispatch.assert_called_once_with(name, expected)
+    ordinary.assert_not_called()
+
+
+@pytest.mark.parametrize("confirm", [False, "true", 1, None])
+def test_config_confirmation_is_strict(direct_gateway, io, confirm):
+    args = {"bk_biz_id": "2", "configs": {"grafana/a.json": "{}"}}
+    if confirm is not None:
+        args["confirm"] = confirm
+    response, _, _, _ = direct_gateway("create_dashboard", args)
+    assert response.status_code == 400
+    io.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"verified": False},
+        {"gateway": False},
+        {"method": "GET"},
+        {"method": "PUT", "marker": True},
+        {"verified": False, "spoof_headers": True},
+        {"verified": False, "path": "/api/v4/grafana/create_dashboard.json", "script_name": "/monitor"},
+        {"gateway": False, "bearer": True},
+        {"user_name": "other"},
+    ],
+)
+def test_config_denies_unverified_or_unreviewed_requests(direct_gateway, io, opts):
+    args = {"bk_biz_id": "2", "configs": {"grafana/a.json": "{}"}, "confirm": True}
+    response, _, _, ordinary = direct_gateway("create_dashboard", args, **opts)
+    assert response.status_code == 403
+    ordinary.assert_not_called()
+    io.dispatch.assert_not_called()
+
+
+def test_config_check_never_inherits_query_permission(permission_lookup, io):
+    io.monitor.iam_client.is_allowed.side_effect = lambda query: query.action.id == "using_dashboard_mcp"
+    result = permission_lookup(tool_name="create_dashboard", bk_biz_id=2, for_config=True)
+    assert result["config_action"] == "manage_dashboard_v2"
+    assert result["scopes"][0]["mode"] == "management"
+    assert "legacy_permission" not in result["scopes"][0]
+    assert "fallback_permission" not in result["scopes"][0]
+    assert result["authorized"] is False
+    assert result["scopes"][0]["state"] == "missing"
+    with pytest.raises(ValidationError):
+        permission_lookup(tool_name="search_logs", bk_biz_id=2, for_config=True)
+    io.dispatch.assert_not_called()
+
+
+def test_cli_discovery_reports_management_access_without_granting_writes(request_factory, io, monkeypatch):
+    request = request_factory()
+    lookup = source_method(
+        "kernel_api/resource/unified_mcp.py",
+        "LookupToolResource.perform_request",
+        get_tool_registry=registry.get_tool_registry,
+        permission_state=auth.permission_state,
+        get_request=lambda: request,
+    )
+    query = {
+        "for_cli": True,
+        "category": "dashboard",
+        "capability": "mutation",
+        "bk_biz_id": 2,
+        "page": 1,
+        "page_size": 50,
+        "available_only": True,
+    }
+    check = Mock(return_value=False)
+    monkeypatch.setattr(auth, "_can_import_dashboards", check)
+    io.monitor.iam_client.is_allowed.side_effect = AssertionError("unexpected legacy permission check")
+    assert lookup(NS(), query)["tools"] == []
+    check.return_value = True
+    cards = lookup(NS(), query)["tools"]
+    assert all(card["authorization_options"][0]["minimum_grafana_role"] == "Editor" for card in cards)
+    assert {card["name"] for card in cards} == {"create_dashboard", "update_dashboard"}
+    assert all(card["config_action"] == "manage_dashboard_v2" for card in cards)
+    io.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["create_dashboard", "update_dashboard"])
+def test_config_dashboard_uses_import_permissions(monkeypatch, direct_gateway, permission_lookup, io, name):
+    check = Mock(return_value=True)
+    monkeypatch.setattr(auth, "_can_import_dashboards", check)
+    io.monitor.iam_client.is_allowed.side_effect = AssertionError("unexpected legacy permission check")
+    params = {"bk_biz_id": 2, "configs": {"grafana/folder/a.json": "{}"}, "confirm": True}
+    assert permission_lookup(tool_name=name, bk_biz_id=2, for_config=True)["authorized"]
+    assert direct_gateway(name, params)[0].status_code == 200
+    check.return_value = False
+    missing = permission_lookup(tool_name=name, bk_biz_id=2, for_config=True)
+    assert not missing["authorized"]
+    assert "Editor" in missing["next_step"]
+    io.monitor.iam_client.get_apply_url.assert_not_called()
+    assert direct_gateway(name, params)[0].status_code == 403
+    io.dispatch.assert_called_once()
+
+
+@pytest.mark.parametrize("id_type", [int, str])
+@pytest.mark.parametrize("route", ["direct", "native", "legacy"])
+def test_config_strategy_detail_round_trip(direct_gateway, request_factory, io, id_type, route):
+    from kernel_api.unified_mcp.config import config_tool
+
+    name = "update_alarm_strategy"
+    tool = registry.get_tool_registry().get(name)
+    if route != "direct":
+        spec = config_tool(tool).native_permission if route == "native" else None
+        selected = replace(tool, native_permission=spec)
+        request = request_factory()
+        perform = source_method(
+            "kernel_api/resource/unified_mcp.py",
+            "ExecuteToolResource.perform_request",
+            normalize_biz_id_arg=auth.normalize_biz_id_arg,
+            get_tool_registry=lambda: NS(get=lambda _: selected),
+            get_request=lambda **kwargs: request,
+            Draft7Validator=Draft7Validator,
+            ValidationError=ValidationError,
+            get_permission_client=lambda: io.monitor,
+            execute_native_tool=auth.execute_native_tool,
+            dispatch_tool=io.dispatch,
+        )
+
+    def submit(args):
+        if route == "direct":
+            return direct_gateway(name, args)[0].status_code
+        try:
+            perform(NS(), {"tool_name": name, "tool_args": args})
+        except ValidationError:
+            return 400
+        return 200
+
+    query = {
+        "id": id_type(4),
+        "alias": "a",
+        "data_source_label": "bk_monitor",
+        "data_type_label": "time_series",
+        "metric_field": "sample_count",
+        "data_label": "sample",
+        "unit": "ms",
+        "agg_interval": 60,
+    }
+    item = {
+        "id": id_type(3),
+        "name": "sample",
+        "query_configs": [query],
+        "no_data_config": {},
+        "target": [],
+        "algorithms": [{"id": 8, "type": "Threshold", "config": [[{"method": "gt", "threshold": 7}]]}],
+        "time_delay": 60,
+        "access_lookback_periods": 2,
+        "query_output_config": {"response_contract": "sample"},
+    }
+    detail = {
+        "id": id_type(1),
+        "bk_biz_id": 2,
+        "name": "sample",
+        "type": "monitor",
+        "source": "bk_monitor",
+        "scenario": "os",
+        "is_enabled": True,
+        "is_invalid": False,
+        "invalid_type": "",
+        "version": "v2",
+        "create_time": "earlier",
+        "update_time": "current",
+        "config_version": "revision",
+        "edit_allowed": True,
+        "is_bcs_managed": False,
+        "create_user": "creator",
+        "update_user": "editor",
+        "items": [item],
+        "detects": [{"id": id_type(5), "level": 2, "trigger_config": {}, "recovery_config": {}}],
+        "notice": {"user_groups": [6], "user_group_list": []},
+        "actions": [{"id": 7, "user_group_list": []}],
+        "labels": [],
+        "app": "",
+        "path": "",
+        "priority": None,
+        "priority_group_key": "",
+        "metric_type": "time_series",
+        "issue_config": None,
+        "confirm": True,
+    }
+    item["algorithms"][0]["config"][0][0]["threshold"] = 9
+    assert submit(detail) == 200
+    sent = io.dispatch.call_args.args[1]
+    assert sent["config_version"] == "revision" and sent["update_time"] == "current"
+    readonly = {"version", "edit_allowed", "is_bcs_managed", "create_time", "create_user", "update_user"}
+    assert readonly.isdisjoint(sent)
+    assert detail["is_bcs_managed"] is False
+    expected = {k: v for k, v in item.items() if k not in {"time_delay", "access_lookback_periods"}}
+    expected["query_configs"] = [{**query, "id": 4}]
+    assert sent["items"] == [expected]
+    assert query["id"] == id_type(4)
+    assert sent["notice"] == {"user_groups": [6]} and sent["actions"] == [{"id": 7}]
+    assert "time_delay" in item
+    for invalid in [
+        {"from_dashboard": {}},
+        {"config_version": None},
+        {"items": [{**item, "unknown": 0}]},
+        {"items": [{**item, "query_configs": [{**query, "id": " 4"}]}]},
+        {"items": [{**item, "query_configs": [{**query, "id": "4\n"}]}]},
+        {"items": [{**item, "query_configs": [{**query, "id": True}]}]},
+        {"confirm": False},
+    ]:
+        assert submit({**detail, **invalid}) == 400
+    io.dispatch.assert_called_once()
+
+
+def test_config_schema_reports_management_action_only():
+    lookup = source_method(
+        "kernel_api/resource/unified_mcp.py",
+        "LookupToolSchemaResource.perform_request",
+        get_tool_registry=registry.get_tool_registry,
+        ValidationError=ValidationError,
+    )
+    schema = lookup(NS(), {"tool_name": "create_dashboard", "for_config": True})
+    assert schema["permission"]["mode"] == "management"
+    assert "MCP 权限优先" not in schema["description"]
+    assert schema["permission"]["action_id"] == "manage_dashboard_v2"
+    assert schema["permission"]["authorization_options"] == [
+        {"minimum_grafana_role": "Editor"},
+        {"business_action": "new_dashboard", "all_dashboards_action": "edit_single_dashboard"},
+    ]
+    assert schema["execution"]["requires_confirmation"] is True
+    assert schema["input_schema"]["properties"]["configs"]["type"] == "object"
+    with pytest.raises(ValidationError):
+        lookup(NS(), {"tool_name": "search_logs", "for_config": True})
+
+
+@pytest.mark.parametrize(
+    "path,content",
+    [
+        ("rule/a.yaml", "{}"),
+        ("grafana/a/b/c.json", "{}"),
+        ("grafana/../a.json", "{}"),
+        ("grafana/b.json", "[]"),
+        ("grafana/b.json", "{"),
+    ],
+)
+def test_config_dashboard_import_rejects_invalid_entries_as_a_batch(direct_gateway, io, path, content):
+    params = {"bk_biz_id": "2", "configs": {"grafana/a.json": "{}", path: content}, "confirm": True}
+    response, *_ = direct_gateway("create_dashboard", params)
+    assert response.status_code == 400
+    io.dispatch.assert_not_called()

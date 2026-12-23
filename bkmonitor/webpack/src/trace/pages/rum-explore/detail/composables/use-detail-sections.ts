@@ -26,21 +26,27 @@
 import { computed, unref } from 'vue';
 import type { MaybeRef } from 'vue';
 
+import { formatUnitValue } from '../../utils';
 import {
-  CARD_GROUP_TITLE_MAP,
+  ACTION_TARGET_SELECTOR_FIELD,
   CARDS_PER_ROW,
+  KEY_INFO_COPY_FIELDS,
+  KEY_INFO_MONO_FIELDS,
+  KEY_INFO_MUTED_FIELDS,
+  LONG_TASK_ACTION_IDS_FIELD,
   MILESTONES_KEY_MAP,
   RATING_FALLBACK_META,
   RATING_META,
+  RESOURCE_TRANSFER_IMAGE_FIELDS,
   RumSectionTypeEnum,
   SECTION_TITLE_MAP,
   VITAL_METRIC_META,
-  WATERFALL_FALLBACK_COLORS,
+  WATERFALL_BLOCK_COLORS,
   WATERFALL_MERGED_PHASES,
-  WATERFALL_PHASE_COLOR,
-  WATERFALL_TTFB_MARKER_KEY,
+  WEBSOCKET_CONNECTION_ID_FIELD,
 } from '../constants';
-import { getCardDescriptor, itemToCard } from '../registry/card-registry';
+import { EMPTY_TEXT, getCardDescriptor, itemToCard } from '../registry/card-registry';
+import { transformSections } from '../registry/section-transform-registry';
 import { getSpanTypeDetailConfig } from '../registry/span-type-registry';
 import { formatDuration } from '@/components/trace-view/utils/date';
 
@@ -49,8 +55,10 @@ import type { IRumExtraCardBuilder } from '../registry/span-type-registry';
 import type {
   IRumCardHandlers,
   IRumCardResolveCtx,
+  IRumDetailItem,
   IRumDetailSection,
   IRumDetailSectionVM,
+  IRumKeyInfoRowVM,
   IRumRatingBarData,
   IRumRatingBarVM,
   IRumRatingConfig,
@@ -58,12 +66,17 @@ import type {
   IRumRecordDetail,
   IRumRelatedData,
   IRumSummaryCardVM,
-  IRumTtfbBreakdownVM,
+  IRumTransferRowVM,
   IRumWaterfallData,
+  IRumWaterfallGroupVM,
   IRumWaterfallVM,
 } from '../typings';
 
 const t = (text: string) => window.i18n.t(text) as string;
+
+/** 紧凑格式化耗时：与卡片 / 标签展示口径一致，去掉 formatDuration 在双单位之间的空格 */
+const formatCompactDuration = (duration: number, unit: string) =>
+  formatDuration(Number(duration) || 0, '', 2, unit).replace(/ /g, '');
 
 /**
  * @description 瀑布图区块：把绝对时序换算成百分比布局
@@ -71,34 +84,43 @@ const t = (text: string) => window.i18n.t(text) as string;
  * DNS / TCP / TLS 耗时为 0 时说明连接被复用，这三段合并成一条说明线而不单独占行。
  */
 export function buildWaterfall(data: IRumWaterfallData, spanType: string): IRumWaterfallVM {
-  const phases = data.phases || [];
+  const groups = data.groups || [];
+  const unit = data.unit || 'us';
+  const allPhases = groups.flatMap(group => group.phases || []);
   const total =
-    data.total_duration || phases.reduce((max, phase) => Math.max(max, phase.start + phase.duration), 0) || 1;
-  const mergedNames: string[] = [];
-  const rows = phases
-    .filter(phase => {
-      const mergedName = WATERFALL_MERGED_PHASES[phase.key];
-      if (mergedName && phase.duration <= 0) {
-        mergedNames.push(mergedName);
-        return false;
-      }
-      return true;
-    })
-    .map((phase, index) => ({
-      key: phase.key,
-      hover: phase.hover,
-      label: phase.alias || phase.key,
-      durationText: formatDuration(Number(phase.duration) || 0, '', 2, data.unit || 'us').replace(/ /g, ''),
-      startPercent: Math.min((phase.start / total) * 100, 100),
-      durationPercent: Math.max(Math.min((phase.duration / total) * 100, 100), phase.duration > 0 ? 1 : 0),
-      color: WATERFALL_PHASE_COLOR[phase.key] || WATERFALL_FALLBACK_COLORS[index % WATERFALL_FALLBACK_COLORS.length],
-    }));
+    data.total_duration || allPhases.reduce((max, phase) => Math.max(max, phase.start + phase.duration), 0) || 1;
+  /** 本图取色池：按阶段集合洗牌，行按顺序取色以保证同图内颜色互不重复（色板 20 色，行数超出时循环复用） */
+  const colorPool = shuffleWaterfallBlockColors(allPhases.map(phase => phase.key).join('|'));
+  let colorIndex = 0;
+  const groupVMs: IRumWaterfallGroupVM[] = groups.map((group, groupIndex) => {
+    const mergedNames: string[] = [];
+    const rows = (group.phases || [])
+      .filter(phase => {
+        const mergedName = WATERFALL_MERGED_PHASES[phase.key];
+        if (mergedName && phase.duration <= 0) {
+          mergedNames.push(mergedName);
+          return false;
+        }
+        return true;
+      })
+      .map(phase => ({
+        key: phase.key,
+        hover: phase.hover,
+        label: phase.alias || phase.key,
+        durationText: formatCompactDuration(phase.duration, unit),
+        startPercent: Math.min((phase.start / total) * 100, 100),
+        durationPercent: Math.max(Math.min((phase.duration / total) * 100, 100), phase.duration > 0 ? 1 : 0),
+        color: colorPool[colorIndex++ % colorPool.length],
+      }));
+    return { key: `${group.alias || 'group'}_${groupIndex}`, alias: group.alias, rows, mergedNames };
+  });
+  const rows = groupVMs.flatMap(group => group.rows);
   return {
     rows,
+    groups: groupVMs,
     durationTotal: total,
-    mergedNames,
+    unit,
     behavior: spanType === 'view' ? 'complex' : 'simplicity',
-    ttfbBreakdown: buildTtfbBreakdown(data),
     markers: (data.markers || []).map(marker => ({
       key: marker.key,
       hover: marker.hover,
@@ -106,7 +128,7 @@ export function buildWaterfall(data: IRumWaterfallData, spanType: string): IRumW
       percent: Math.min((marker.value / total) * 100, 100),
       value: marker.value,
       color: RATING_META[matchRating(marker.value, marker['display.rating_config'])].color,
-      valueText: formatDuration(Number(marker.value) || 0, '', 2, data.unit || 'us').replace(/ /g, ''),
+      valueText: formatCompactDuration(marker.value, unit),
     })),
     milestones: data.milestones
       ?.filter(item => item.value)
@@ -114,7 +136,7 @@ export function buildWaterfall(data: IRumWaterfallData, spanType: string): IRumW
         key: item.key,
         hover: item.hover,
         name: MILESTONES_KEY_MAP[item.key],
-        value: formatDuration(item.value, '', 2, data.unit || 'us').replace(/ /g, ''),
+        value: formatCompactDuration(item.value, unit),
       })),
   };
 }
@@ -153,14 +175,23 @@ export function useDetailSections(
     const data = unref(detail);
     if (!data) return [];
     const type = unref(spanType);
+    const isRelatedLoading = unref(relatedLoading);
     const ctx: IRumCardResolveCtx = {
       ...unref(baseCtx),
       handlers,
       originData: data.origin_data || {},
       related: unref(related),
+      relatedLoading: isRelatedLoading,
     };
-    const { extraCards = {}, extraSections = [] } = getSpanTypeDetailConfig(type);
-    const isRelatedLoading = unref(relatedLoading);
+    const {
+      extraCards = {},
+      extraKeyInfoRows = {},
+      extraSections = [],
+      hiddenSections,
+      sectionTitles = {},
+    } = getSpanTypeDetailConfig(type);
+    /** 静态数组直接使用；谓词形式按上下文（如资源类型）动态给出隐藏集合 */
+    const hiddenSectionKeys = typeof hiddenSections === 'function' ? hiddenSections(ctx) : (hiddenSections ?? []);
     const buildExtraCards = (builders: IRumExtraCardBuilder[], keyPrefix: string) =>
       builders
         .map((build, index) => {
@@ -170,10 +201,13 @@ export function useDetailSections(
         .filter(Boolean) as IRumSummaryCardVM[];
 
     const vms = (data?.sections || []).reduce((acc, section) => {
+      /** 类型已声明的冗余区块直接跳过（如 Action 的关键信息，信息由操作信息行覆盖） */
+      if (hiddenSectionKeys.includes(section.key)) return acc;
       const base: IRumDetailSectionVM = {
         key: section.key,
         type: section.type,
-        title: SECTION_TITLE_MAP[section.key] || '',
+        /** 标题优先取 span 类型按资源类型等上下文动态给出的覆盖值 */
+        title: sectionTitles[section.key]?.(ctx) || SECTION_TITLE_MAP[section.key] || '',
       };
       switch (section.type) {
         case RumSectionTypeEnum.SUMMARY_CARDS: {
@@ -182,35 +216,20 @@ export function useDetailSections(
           const extras = extraCards[section.key]
             ? buildExtraCards(extraCards[section.key], `${section.key}_extra`)
             : [];
-          /** 登记了组标题的区块按分组形态渲染，标题由组标题栏承担，外层不再重复渲染标题行 */
-          const groupTitle = CARD_GROUP_TITLE_MAP[`${type}.${section.key}`] ?? CARD_GROUP_TITLE_MAP[section.key];
-          /** view的web_vitals需要前端特殊处理，把web_vitals放到key_info卡片中，横向展示 */
-          if (type === 'view' && section.key === 'web_vitals') {
-            const keyInfoCard = acc.find(item => item.key === 'key_info');
-            keyInfoCard.cardGroups.push({
-              key: section.key,
-              title: groupTitle,
-              rows: chunkCards([...cards, ...extras]),
-            });
-            return acc;
-          } else if (groupTitle) {
-            acc.push({
-              ...base,
-              cardGroups: [{ key: section.key, title: groupTitle, rows: chunkCards([...cards, ...extras]) }],
-            });
-          } else {
-            acc.push({ ...base, cardRows: chunkCards([...cards, ...extras]) });
-          }
+          /** 分组与排序等按 span 类型的编排交给各类型区块组件，这里只产出逐行卡片 */
+          acc.push({ ...base, cardRows: chunkCards([...cards, ...extras]) });
           break;
         }
         case RumSectionTypeEnum.WATERFALL: {
-          const waterfallData = (section.data || { phases: [], unit: 'ms' }) as IRumWaterfallData;
+          const waterfallData = (section.data || { groups: [], unit: 'ms' }) as IRumWaterfallData;
           const waterfall = buildWaterfall(waterfallData, type);
           acc.push({
             ...base,
             waterfall,
+            /** 资源传输信息面板仅在接口下发 resource_transfer 时渲染；image 类型按设计稿仅保留三项 */
+            transferRows: buildTransferRows(waterfallData.resource_transfer, ctx),
             subTitle: waterfallData.total_duration
-              ? `${t('总耗时')}：${formatDuration(Number(waterfallData.total_duration) || 0, '', 2, waterfallData.unit || 'us').replace(/ /g, '')}`
+              ? `${t('总耗时')}：${formatCompactDuration(waterfallData.total_duration, waterfallData.unit || 'us')}`
               : '',
             spanType: type,
           });
@@ -219,6 +238,21 @@ export function useDetailSections(
         case RumSectionTypeEnum.RATING_BAR:
           acc.push({ ...base, ratingBar: buildRatingBar(section.data as IRumRatingBarData) });
           break;
+        case RumSectionTypeEnum.KEY_VALUE_LIST: {
+          /** 接口下发的关键信息（items）走横向键值行；按 span 类型追加的扩展行在末尾补上 */
+          const extraRows = extraKeyInfoRows[section.key]?.(ctx) ?? [];
+          const rows = [...buildKeyInfoRows(section.items, ctx), ...extraRows];
+          if (!rows.length) {
+            acc.push(base);
+            break;
+          }
+          acc.push({
+            ...base,
+            type: RumSectionTypeEnum.KEY_INFO_LIST,
+            keyInfoRows: rows,
+          });
+          break;
+        }
         default:
           acc.push(base);
       }
@@ -231,6 +265,13 @@ export function useDetailSections(
         title: SECTION_TITLE_MAP[extra.key] || '',
         loading: isRelatedLoading,
       };
+      /** 归因脚本取自 origin_data，不依赖关联数据，无脚本时直接不渲染 */
+      if (extra.type === RumSectionTypeEnum.SCRIPT_TABLE) {
+        const scriptRows = extra.scriptRows?.(ctx) ?? [];
+        if (!scriptRows.length) continue;
+        vms.push({ ...base, loading: false, scriptRows });
+        continue;
+      }
       if (extra.type === RumSectionTypeEnum.KEY_VALUE_LIST) {
         const keyValues = extra.keyValues?.(ctx) ?? [];
         if (!keyValues.length && !isRelatedLoading) continue;
@@ -242,10 +283,55 @@ export function useDetailSections(
       vms.push({ ...base, cardRows: chunkCards(cards) });
     }
 
-    return vms;
+    /** 归一化后按 span 类型做区块级编排，返回的就是渲染层直接消费的最终视图模型 */
+    return transformSections(type, vms);
   });
 
   return { sectionVMs };
+}
+
+/**
+ * @description 关键信息横向键值行：把接口 key_info_list 的平铺字段项翻译成一行 label：value
+ *
+ * 标题取字段别名（display. 字段由后端给出 field_alias），取值优先取后端格式化别名，
+ * 否则按字段元信息格式化；完整地址这类字段登记为等宽字体并提供复制。
+ * 目标元素选择器额外带上悬浮面板数据，并标记为独占整行。
+ */
+function buildKeyInfoRows(items: IRumDetailSection['items'], ctx: IRumCardResolveCtx): IRumKeyInfoRowVM[] {
+  /** 目标元素的 DOM 层级（从外到内），缺失时交由 SelectorPanel 按 selector 顶层拆分 */
+  const rawTargetPath = ctx.originData?.attributes?.['action.target.path'];
+  const targetPath = Array.isArray(rawTargetPath) ? rawTargetPath.map(value => String(value)) : [];
+  return (items ?? []).map(item => {
+    const value = item.alias ?? ctx.formatField(item.field_name, item.value);
+    const isSelector = item.field_name === ACTION_TARGET_SELECTOR_FIELD;
+    /** WebSocket 连接 ID：行内追加「查看连接记录」动作，切到链路上下文按连接 ID 过滤定位（见协议 3.5） */
+    const isConnectionId = item.field_name === WEBSOCKET_CONNECTION_ID_FIELD;
+    const locateConnectionRecords = ctx.handlers?.locateConnectionRecords;
+    /** Long Task 关联操作 ID 列表：点击跳转链路上下文并高亮定位到关联 Action（见设计稿「关联操作」备注） */
+    const isLongTaskAction = item.field_name === LONG_TASK_ACTION_IDS_FIELD;
+    const locateRelatedAction = ctx.handlers?.locateRelatedAction;
+    const actionIds = isLongTaskAction
+      ? (Array.isArray(item.value) ? item.value : [item.value]).map(id => String(id ?? '')).filter(Boolean)
+      : [];
+    return {
+      key: item.field_name,
+      label: `${item.field_alias || ctx.getFieldAlias(item.field_name)}：`,
+      value: value || '',
+      mono: KEY_INFO_MONO_FIELDS.has(item.field_name),
+      muted: KEY_INFO_MUTED_FIELDS.has(item.field_name),
+      copy: KEY_INFO_COPY_FIELDS.has(item.field_name) && !!value,
+      link: isLongTaskAction && !!value,
+      onClick:
+        isLongTaskAction && actionIds.length && locateRelatedAction ? () => locateRelatedAction(actionIds) : undefined,
+      action:
+        isConnectionId && value && locateConnectionRecords
+          ? { label: t('查看连接记录'), onClick: () => locateConnectionRecords(String(item.value ?? value)) }
+          : undefined,
+      /** 选择器独占整行，悬浮展开完整 Selector 与 DOM 层级 */
+      fullWidth: isSelector,
+      panel: isSelector ? { selector: String(item.value ?? ''), path: targetPath } : undefined,
+    };
+  });
 }
 
 /**
@@ -262,7 +348,7 @@ function buildRatingBar(data: IRumRatingBarData): IRumRatingBarVM {
    * lcp / fcp / inp / ttfb 为毫秒耗时，按 ms 自适应换算展示（如 2.5s、180ms）；
    * cls 为 0~1 的无量纲分数，原样展示，不拼时间单位
    */
-  const formatValue = (num: number) => (unit ? formatDuration(num, '', 2, 'ms') : String(num));
+  const formatValue = (num: number) => (unit ? formatUnitValue(num, unit) : String(num));
   const segments: IRumRatingSegmentVM[] = [];
   let thumbPercent = 0;
   /** 指标值可能恰好落在 0%，不能用 thumbPercent 自身判断是否已定位 */
@@ -325,23 +411,24 @@ function buildSummaryCards(section: IRumDetailSection, spanType: string, ctx: IR
 }
 
 /**
- * @description TTFB 分解：把结束时间不晚于 TTFB 时间点的阶段（浏览器准备 / DNS / TCP / TLS / 等待首字节）作为分摊
- * TTFB 的子项，给出子项合计与 TTFB 主值的差值
+ * @description 资源传输信息行：把接口 loading_timing.data.resource_transfer 的字段项翻译成一行 label：value
  *
- * 后端没返回 TTFB 时间点标记、或没有落在 TTFB 之前的阶段时不返回，UI 不展示该说明。
+ * 标题取字段别名（display. 字段由后端给出 field_alias），取值优先取后端格式化别名，
+ * 否则按字段元信息格式化（数值类字段的信封大小经 field_unit=bytes 换算，如 3.2 KiB）。
+ * image 类型按设计稿仅保留资源发起方式、资源获取方式与资源大小三项，其余类型沿用接口下发的全部字段。
  */
-function buildTtfbBreakdown(data: IRumWaterfallData): IRumTtfbBreakdownVM | undefined {
-  const unit = data.unit || 'us';
-  const ttfb = (data.markers || []).find(marker => marker.key === WATERFALL_TTFB_MARKER_KEY);
-  const ttfbValue = Number(ttfb?.value);
-  if (!Number.isFinite(ttfbValue)) return undefined;
-  const items = (data.phases || []).filter(phase => phase.start + phase.duration <= ttfbValue);
-  if (!items.length) return undefined;
-  const itemsTotal = items.reduce((sum, phase) => sum + (Number(phase.duration) || 0), 0);
-  return {
-    itemsTotalText: formatDuration(itemsTotal, '', 2, unit).replace(/ /g, ''),
-    diffText: formatDuration(Math.abs(ttfbValue - itemsTotal), '', 2, unit).replace(/ /g, ''),
-  };
+function buildTransferRows(items: IRumDetailItem[] | undefined, ctx: IRumCardResolveCtx): IRumTransferRowVM[] {
+  const isImage = String(ctx.originData?.attributes?.['resource.type'] ?? '').toLowerCase() === 'image';
+  return (items ?? []).reduce<IRumTransferRowVM[]>((rows, item) => {
+    if (!isImage || RESOURCE_TRANSFER_IMAGE_FIELDS.has(item.field_name)) {
+      rows.push({
+        key: item.field_name,
+        label: item.field_alias || ctx.getFieldAlias(item.field_name),
+        value: item.alias || ctx.formatField(item.field_name, item.value) || EMPTY_TEXT,
+      });
+    }
+    return rows;
+  }, []);
 }
 
 /** 把卡片列表按每行固定张数切行 */
@@ -351,4 +438,33 @@ function chunkCards(cards: IRumSummaryCardVM[]): IRumSummaryCardVM[][] {
     rows.push(cards.slice(i, i + CARDS_PER_ROW));
   }
   return rows;
+}
+
+/**
+ * @description 为本张瀑布图生成取色序列：以本图阶段集合为种子对色板做确定性 Fisher-Yates 洗牌，
+ * 同一张图内按顺序取色即可保证各色块颜色互不重复；数据不变时序列稳定，视图模型重算不会导致颜色跳变。
+ */
+function shuffleWaterfallBlockColors(seedKey: string): string[] {
+  let seed = 0;
+  for (let i = 0; i < seedKey.length; i++) {
+    seed = (seed * 31 + seedKey.charCodeAt(i)) >>> 0;
+  }
+  /** xorshift32 的 0 状态是不动点，空种子时替换为非零常量，避免退化成固定置换 */
+  if (seed === 0) seed = 0x9e3779b9;
+  /** xorshift32 伪随机，保证同一种子得到同一洗牌结果 */
+  const nextRandom = () => {
+    seed ^= seed << 13;
+    seed >>>= 0;
+    seed ^= seed >>> 17;
+    seed >>>= 0;
+    seed ^= seed << 5;
+    seed >>>= 0;
+    return seed;
+  };
+  const colors = WATERFALL_BLOCK_COLORS.slice();
+  for (let i = colors.length - 1; i > 0; i--) {
+    const j = nextRandom() % (i + 1);
+    [colors[i], colors[j]] = [colors[j], colors[i]];
+  }
+  return colors;
 }

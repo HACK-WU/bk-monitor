@@ -18,6 +18,7 @@ from bkmonitor.data_source import (
     BkdataTimeSeriesDataSource,
     BkMonitorLogDataSource,
     BkMonitorTimeSeriesDataSource,
+    BkRumDataSource,
     CustomEventDataSource,
     CustomTimeSeriesDataSource,
     DataSource,
@@ -51,6 +52,8 @@ def mock_get_es_data():
     query.DATA_SOURCE[DataSourceLabel.CUSTOM][DataTypeLabel.EVENT]["query"] = get_es_data
     query.DATA_SOURCE[DataSourceLabel.BK_APM][DataTypeLabel.LOG]["query"] = get_es_data
     query.DATA_SOURCE[DataSourceLabel.BK_APM][DataTypeLabel.TIME_SERIES]["query"] = get_es_data
+    query.DATA_SOURCE[DataSourceLabel.BK_RUM][DataTypeLabel.LOG]["query"] = get_es_data
+    query.DATA_SOURCE[DataSourceLabel.BK_RUM][DataTypeLabel.TIME_SERIES]["query"] = get_es_data
     return get_es_data
 
 
@@ -602,6 +605,76 @@ class TestDataSource:
         assert data_source._get_unify_query_table_suffix() == "_clustered"
         assert data_source.switch_unify_query(100147) is True
         assert data_source._get_unify_query_table() == "bklog_index_set_1_clustered"
+
+    @pytest.mark.parametrize(
+        ("query_config_patch", "has_route", "expected_suffix"),
+        [
+            ({"agg_condition": [{"key": "signature", "method": "exists", "value": [""]}]}, True, "_clustered"),
+            ({"agg_dimension": ["signature", "service"]}, True, "_clustered"),
+            # 未开启聚类的索引集可能有同名业务字段，仍查普通表。
+            ({"agg_dimension": ["signature"]}, False, ""),
+        ],
+    )
+    def test_log_search_time_series_signature_uses_clustered_route(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        query_config_patch: dict,
+        has_route: bool,
+        expected_suffix: str,
+    ) -> None:
+        query_config = {
+            "result_table_id": "2_bklog.nginx_access_error_1",
+            "index_set_id": 1,
+            "agg_method": "COUNT",
+            "agg_dimension": [],
+            "agg_condition": [],
+            **query_config_patch,
+        }
+        has_log_clustered_route = MagicMock(return_value=has_route)
+        monkeypatch.setattr("bkmonitor.data_source.data_source.has_log_clustered_route", has_log_clustered_route)
+
+        data_source = LogSearchTimeSeriesDataSource.init_by_query_config(query_config, bk_biz_id=2)
+
+        assert data_source._get_unify_query_table() == f"bklog_index_set_1{expected_suffix}"
+        has_log_clustered_route.assert_called_with("1")
+
+    def test_log_search_time_series_without_signature_skips_route_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        query_config = {
+            "result_table_id": "2_bklog.nginx_access_error_1",
+            "index_set_id": 1,
+            "agg_method": "COUNT",
+            "agg_dimension": ["service"],
+            "agg_condition": [],
+        }
+        has_log_clustered_route = MagicMock(return_value=True)
+        monkeypatch.setattr("bkmonitor.data_source.data_source.has_log_clustered_route", has_log_clustered_route)
+
+        data_source = LogSearchTimeSeriesDataSource.init_by_query_config(query_config, bk_biz_id=2)
+
+        assert data_source._get_unify_query_table() == "bklog_index_set_1"
+        has_log_clustered_route.assert_not_called()
+
+    @pytest.mark.django_db(databases="__all__")
+    def test_has_log_clustered_route_matches_clustered_data_label(self) -> None:
+        from bkmonitor.data_source.data_source import has_log_clustered_route
+        from metadata.models import ResultTable
+
+        has_log_clustered_route.cache_clear()
+        common = {"default_storage": "elasticsearch", "is_custom_table": True}
+        ResultTable.objects.create(
+            table_id="bklog_index_set_1_clustered.__default__",
+            data_label="bklog_index_set_1_clustered",
+            bk_tenant_id="tenant-a",
+            **common,
+        )
+        ResultTable.objects.create(
+            table_id="bklog_index_set_2.__default__", data_label="bklog_index_set_2", bk_tenant_id="system", **common
+        )
+
+        # 索引集 ID 全局唯一，路由登记在哪个租户下都能命中。
+        assert has_log_clustered_route("1") is True
+        assert has_log_clustered_route("2") is False
+        has_log_clustered_route.cache_clear()
 
     def test_log_search_log_query_data(self, mock_es_query_search):
         query_config = {
@@ -1999,5 +2072,157 @@ class TestBkApmTraceDataSource:
                 "function": [],
                 "time_aggregation": {},
                 "keep_columns": select,
+            }
+        ]
+
+    def test_process_unify_query_log_pads_missing_object_roots_for_selected_subkeys(self):
+        data_source = BkApmTraceDataSource(
+            bk_biz_id=2,
+            table="2_bkapm.trace_demo",
+            time_field="end_time",
+            select=["trace_id", "span_id", "resource", "status.code", "attributes.http.method"],
+            order_by=[],
+        )
+
+        records = data_source.process_unify_query_log(
+            [
+                {
+                    "trace_id": "trace-1",
+                    "span_id": "span-1",
+                    "resource.service.name": "collector",
+                },
+                {
+                    "trace_id": "trace-1",
+                    "span_id": "span-2",
+                    "resource.service.name": "query",
+                    "status.code": 0,
+                    "attributes.http.method": "GET",
+                    "attributes.db.system": "mysql",
+                },
+            ]
+        )
+
+        assert records == [
+            {
+                "trace_id": "trace-1",
+                "span_id": "span-1",
+                "resource": {"service.name": "collector"},
+                "status": {},
+                "attributes": {},
+            },
+            {
+                "trace_id": "trace-1",
+                "span_id": "span-2",
+                "resource": {"service.name": "query"},
+                "status": {"code": 0},
+                "attributes": {"http.method": "GET", "db.system": "mysql"},
+            },
+        ]
+
+    def test_process_unify_query_log_does_not_pad_unselected_object_roots(self):
+        data_source = BkApmTraceDataSource(
+            bk_biz_id=2,
+            table="2_bkapm.trace_demo",
+            time_field="end_time",
+            select=["trace_id"],
+            order_by=[],
+        )
+
+        records = data_source.process_unify_query_log([{"trace_id": "trace-1"}])
+
+        assert records == [{"trace_id": "trace-1"}]
+
+    def test_query_log_pads_missing_object_roots_and_converts_time_range(self, mock_get_es_data):
+        select = ["trace_id", "span_id", "resource", "status", "attributes.http.method"]
+        data_source = BkApmTraceDataSource(
+            bk_biz_id=2,
+            table="2_bkapm.trace_demo",
+            time_field="end_time",
+            select=select,
+            order_by=["end_time desc"],
+        )
+        mock_get_es_data.return_value = {
+            "hits": {
+                "total": {"value": 1, "relation": "eq"},
+                "hits": [
+                    {
+                        "_source": {
+                            "trace_id": "trace-1",
+                            "span_id": "span-1",
+                            "resource": {"service.name": "collector"},
+                            "status": {"code": 0},
+                            "end_time": 1614334810000,
+                        }
+                    }
+                ],
+            }
+        }
+
+        records, total = data_source.query_log(start_time=1614334800, end_time=1614334860, limit=1)
+
+        must_filters = mock_get_es_data.call_args[1]["query_body"]["query"]["bool"]["filter"]["bool"]["must"]
+        assert {"range": {"end_time": {"gte": 1614334800000}}} in must_filters
+        assert {"range": {"end_time": {"lt": 1614334860000}}} in must_filters
+        assert total == 1
+        assert records == [
+            {
+                "trace_id": "trace-1",
+                "span_id": "span-1",
+                "resource": {"service.name": "collector"},
+                "status": {"code": 0},
+                "end_time": 1614334810000,
+                "attributes": {},
+            }
+        ]
+
+    def test_bk_rum_query_log_preserves_fields_and_pads_selected_object_roots(self, mock_get_es_data):
+        select: list[str] = [
+            "session_id",
+            "span_id",
+            "bk_biz_id",
+            "app_name",
+            "resource",
+            "status.code",
+            "attributes.page.url",
+        ]
+        data_source = BkRumDataSource(
+            bk_biz_id=2,
+            table="2_bkrum.rum_demo",
+            time_field="end_time",
+            select=select,
+            order_by=["end_time desc"],
+        )
+        mock_get_es_data.return_value = {
+            "hits": {
+                "total": {"value": 1, "relation": "eq"},
+                "hits": [
+                    {
+                        "_source": {
+                            "session_id": "session-1",
+                            "span_id": "span-1",
+                            "bk_biz_id": 2,
+                            "app_name": "demo",
+                            "resource": {"sdk.name": "rum-web"},
+                            "attributes": {"page.url": "https://example.com/home"},
+                            "end_time": 1614334810000,
+                        }
+                    }
+                ],
+            }
+        }
+
+        records, total = data_source.query_log(start_time=1614334800, end_time=1614334860, limit=1)
+
+        assert total == 1
+        assert records == [
+            {
+                "session_id": "session-1",
+                "span_id": "span-1",
+                "bk_biz_id": 2,
+                "app_name": "demo",
+                "resource": {"sdk.name": "rum-web"},
+                "attributes": {"page.url": "https://example.com/home"},
+                "status": {},
+                "end_time": 1614334810000,
             }
         ]

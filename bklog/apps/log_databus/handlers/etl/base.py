@@ -33,6 +33,7 @@ from apps.feature_toggle.plugins.constants import FEATURE_COLLECTOR_ITSM
 from apps.log_clustering.handlers.clustering_config import ClusteringConfigHandler
 from apps.log_clustering.tasks.flow import update_clustering_clean
 from apps.log_databus.constants import (
+    DORIS_CLUSTER_TYPE,
     ETL_PARAMS,
     REGISTERED_SYSTEM_DEFAULT,
     STORAGE_CLUSTER_TYPE,
@@ -62,7 +63,7 @@ from apps.log_search.constants import (
     FieldDateFormatEnum,
 )
 from apps.log_search.handlers.index_set import IndexSetHandler
-from apps.log_search.models import Scenario
+from apps.log_search.models import LogIndexSet, Scenario
 from apps.models import model_to_dict
 from apps.utils.db import array_group
 from apps.utils.local import get_request_username
@@ -126,6 +127,7 @@ class EtlHandler:
                         raise EtlStorageUsedException()
 
     def itsm_pre_hook(self, data, collect_config_id):
+        self.assessment_ticket_sn = None
         if not FeatureToggleObject.switch(name=FEATURE_COLLECTOR_ITSM):
             return data, True
 
@@ -143,11 +145,18 @@ class EtlHandler:
                     "collector_detail": itsm_handler.generate_collector_detail_itsm_form(collect_config),
                 }
             )
-            collect_config.set_itsm_applying(sn)
-            if data["assessment_config"]["need_approval"]:
-                ItsmEtlConfig.objects.create(ticket_sn=sn, request_param=data)
+            # 回调能查到申请时，必须也能读到对应的清洗配置。
+            need_approval = data["assessment_config"]["need_approval"]
+            with transaction.atomic():
+                collect_config.set_itsm_applying(sn)
+                if need_approval:
+                    ItsmEtlConfig.objects.create(ticket_sn=sn, request_param=data)
+                else:
+                    collect_config.set_itsm_success()
+            if need_approval:
                 return itsm_handler.collect_itsm_status(collect_config_id), False
-            collect_config.set_itsm_success()
+            # 仅将本次服务端登记成功的工单传给同一处理器，不能从请求参数取得。
+            self.assessment_ticket_sn = sn
         return data, True
 
     def update_or_create(
@@ -275,10 +284,20 @@ class EtlHandler:
         }
 
     @staticmethod
-    def etl_preview(etl_config, etl_params, data, bk_biz_id=None):
+    def etl_preview(etl_config, etl_params, data, bk_biz_id=None, *, collector: CollectorConfig | None = None):
+        use_v4 = None
+        if collector is not None:
+            bk_biz_id = collector.get_bk_biz_id()
+            if collector.enable_v4 or collector.storage_cluster_type == DORIS_CLUSTER_TYPE:
+                use_v4 = True
+            elif collector.table_id:
+                use_v4 = False
+        if use_v4 is None:
+            use_v4 = FeatureToggleObject.switch("log_v4_data_link", bk_biz_id)
+
         etl_storage = EtlStorage.get_instance(etl_config=etl_config)
         etl_params["bk_biz_id"] = bk_biz_id
-        if FeatureToggleObject.switch("log_v4_data_link", bk_biz_id):
+        if use_v4:
             fields = etl_storage.etl_preview_v4(data, etl_params)
         else:
             fields = etl_storage.etl_preview(data, etl_params)
@@ -331,6 +350,7 @@ class EtlHandler:
         is_platform_index=None,
         platform_index_visibility=None,
         platform_index_filter=None,
+        preserve_active=False,
     ):
         """
         创建索引集
@@ -348,6 +368,17 @@ class EtlHandler:
         index_set_name = _("[采集项]") + self.data.collector_config_name
 
         if self.data.index_set_id:
+            # 在本地保存事务里锁定索引集并补齐未传字段，不跨 metadata 请求持锁。
+            if sort_fields is None or target_fields is None:
+                current = (
+                    LogIndexSet.objects.select_for_update()
+                    .only("sort_fields", "target_fields")
+                    .get(index_set_id=self.data.index_set_id)
+                )
+                if sort_fields is None:
+                    sort_fields = current.sort_fields
+                if target_fields is None:
+                    target_fields = current.target_fields
             index_set_handler = IndexSetHandler(index_set_id=self.data.index_set_id)
             if not view_roles:
                 view_roles = index_set_handler.data.view_roles
@@ -364,6 +395,7 @@ class EtlHandler:
                 is_platform_index=is_platform_index,
                 platform_index_visibility=platform_index_visibility,
                 platform_index_filter=platform_index_filter,
+                preserve_active=preserve_active,
             )
         else:
             if not view_roles:

@@ -4,6 +4,8 @@
 
 多租户部署通过环境变量 `BK_ADMIN_USERNAME` 注入租户虚拟管理员的登录名。未配置时沿用 `bk_admin`。查询使用目标租户 ID，并以用户管理返回的 `bk_username` 作为该租户的管理员身份。
 
+单租户部署显式配置非空登录名时，监控与日志的后台系统调用从 `default` 租户解析该登录名，并使用返回的 `bk_username`。未配置或仅含空白时，各入口沿用原后台账号。登录名无法解析时，后台调用会报错。
+
 ## 依赖管理
 
 项目使用 [uv](https://docs.astral.sh/uv/getting-started/) 管理项目依赖。
@@ -63,6 +65,10 @@ uv remove <package>
 ## 环境变量
 
 项目支持 .env 和环境变量两种方式进行配置。
+
+### 数据源默认链路
+
+启用 `METADATA_ENABLE_V2_VM_DATA_LINK` 后，新申请的 `bk_standard`、`bk_exporter` 和 `bk_fta_event` 数据源默认使用 `bkdata`。插件不再需要单独的 V4 开关。显式指定来源时沿用调用方的选择，存量数据源保持原归属。
 
 ### 独立部署的 InfluxDB 初始化密码
 

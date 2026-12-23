@@ -20,13 +20,14 @@ from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
 
-from alarm_backends.core.lock.service_lock import share_lock
+from alarm_backends.core.lock.service_lock import renewing_share_lock, share_lock
 from bkmonitor.models import QueryConfigModel
 from bkmonitor.utils.tenant import bk_biz_id_to_bk_tenant_id
 from bkmonitor.utils.time_tools import datetime_str_to_datetime
 from bkmonitor.utils.version import compare_versions, get_max_version
 from constants.data_source import DataSourceLabel, DataTypeLabel
 from core.drf_resource import api
+from core.errors.alarm_backends import CronLeaseLost
 from core.prometheus import metrics
 from metadata import models
 from metadata.models.constants import EVENT_GROUP_SLEEP_THRESHOLD, EventGroupStatus
@@ -139,7 +140,7 @@ def check_event_update():
     logger.info("check_event_update:finished, cost->[%s] seconds", cost_time)
 
 
-def refresh_custom_report_2_node_man(bk_biz_id=None):
+def refresh_custom_report_2_node_man(bk_biz_id=None, *, check_lease=None):
     if models.BkCollectorDeployPolicy.is_enabled():
         # 节点管理 V3 下 bk-collector 为新打包的 V3 插件包，必然支持 v2 新配置模版；
         # V2 的 plugin_info 只能查到 V2 插件包，不能再作为版本门禁
@@ -159,10 +160,20 @@ def refresh_custom_report_2_node_man(bk_biz_id=None):
             bk_tenant_ids = [tenant["id"] for tenant in api.bk_login.list_tenant()]
 
         for bk_tenant_id in bk_tenant_ids:
+            if check_lease:
+                check_lease()
             try:
-                models.CustomReportSubscription.refresh_collector_custom_conf(
-                    bk_tenant_id=bk_tenant_id, bk_biz_id=bk_biz_id
+                report = models.CustomReportSubscription.refresh_collector_custom_conf(
+                    bk_tenant_id=bk_tenant_id, bk_biz_id=bk_biz_id, check_lease=check_lease
                 )
+                if bk_biz_id is None:
+                    logger.info(
+                        "finished full custom report refresh, bk_tenant_id(%s), summary(%s)",
+                        bk_tenant_id,
+                        report["summary"],
+                    )
+            except CronLeaseLost:
+                raise
             except Exception as e:
                 logger.exception(
                     f"refresh custom report config to collector error, bk_tenant_id({bk_tenant_id}), bk_biz_id({bk_biz_id}), error({e})"
@@ -174,8 +185,11 @@ def refresh_custom_report_2_node_man(bk_biz_id=None):
         )
 
 
-# 用于定时任务的包装函数，加锁防止任务重叠
-refresh_all_custom_report_2_node_man = share_lock()(refresh_custom_report_2_node_man)
+def refresh_all_custom_report_2_node_man():
+    # Keep the key used by older workers during a rolling upgrade.
+    with renewing_share_lock("refresh_custom_report_2_node_man") as check_lease:
+        if check_lease is not None:
+            refresh_custom_report_2_node_man(check_lease=check_lease)
 
 
 @share_lock()
@@ -268,7 +282,7 @@ def check_custom_event_group_sleep():
 
     need_clean_es_storages: list[models.ESStorage] = []
     for event_group in event_groups:
-        if event_group.table_id in table_ids_with_strategy:
+        if event_group.table_id in table_ids_with_strategy or not event_group.manages_result_table:
             continue
 
         try:
@@ -282,7 +296,7 @@ def check_custom_event_group_sleep():
             event_group.save(update_fields=["status"])
             continue
 
-        indices, index_version = es.get_index_stats()
+        indices, _ = es.get_index_stats()
         if not indices:
             logger.info(
                 f"bk_biz_id({event_group.bk_biz_id}) EventGroup {event_group.event_group_name} "
@@ -294,12 +308,7 @@ def check_custom_event_group_sleep():
 
         last_check_report_time = None
         for index, stats in indices.items():
-            if index_version == "v2":
-                index_re = es.index_re_v2
-            else:
-                index_re = es.index_re_v1
-
-            re_result = index_re.match(index)
+            re_result = es.index_re_v2.match(index)
             current_datetime_str = re_result.group("datetime")
             current_datetime_object = datetime_str_to_datetime(current_datetime_str, es.date_format, es.time_zone)
             if stats["primaries"]["docs"]["count"] > 0 and current_datetime_object >= timezone.now() - timedelta(
@@ -329,7 +338,9 @@ def check_custom_event_group_sleep():
     # 删除需要清理的ESStorage的索引
     for es in need_clean_es_storages:
         client = es.get_client()
-        for index, detail in client.indices.get(f"{es.index_name}*").items():
+        for index, detail in client.indices.get(es.search_format_v2()).items():
+            if not es.index_re_v2.fullmatch(index):
+                continue
             aliases = list(detail.get("aliases", {}).keys())
             params = {"actions": [{"remove": {"index": index, "alias": alias}} for alias in aliases]}
             client.indices.update_aliases(body=params)

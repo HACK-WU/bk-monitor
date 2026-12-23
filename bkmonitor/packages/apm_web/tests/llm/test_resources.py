@@ -258,14 +258,14 @@ class ListTracesResourceTestCase(TestCase):
                     extra_filter=operation_query(
                         "agentlens", [name for name, kind in SPAN_TYPES.items() if kind in {"AGENT", "LLM"}]
                     ),
-                    sort=["start_time asc"],
+                    sort=["start_time asc", "end_time desc"],
                 ),
                 mock.call(
                     ["trace-2", "trace-1"],
                     extra_filter=operation_query(
                         "agentlens", [name for name, kind in SPAN_TYPES.items() if kind in {"AGENT", "LLM"}]
                     ),
-                    sort=["end_time desc"],
+                    sort=["end_time desc", "start_time asc"],
                 ),
             ],
         )
@@ -384,7 +384,7 @@ class ListTracesResourceTestCase(TestCase):
             {
                 "group_id": "session-2",
                 "group_field": "attributes.gen_ai.conversation.id",
-                "status": "error",
+                "status": "success",
                 "input": "问二",
                 "output": "答二",
                 "input_tokens": 30,
@@ -446,7 +446,7 @@ class ListTracesResourceTestCase(TestCase):
                     extra_filter=operation_query(
                         "aidev", [name for name, kind in SPAN_TYPES.items() if kind in {"AGENT", "LLM"}]
                     ),
-                    sort=["start_time asc"],
+                    sort=["start_time asc", "end_time desc"],
                 ),
                 mock.call(
                     ["trace-2", "trace-3", "trace-1"],
@@ -454,7 +454,7 @@ class ListTracesResourceTestCase(TestCase):
                         "aidev", [name for name, kind in SPAN_TYPES.items() if kind in {"AGENT", "LLM"}]
                     )
                     & Q(span_name__neq=["agent.execution"]),
-                    sort=["end_time desc"],
+                    sort=["end_time desc", "start_time asc"],
                 ),
             ],
         )
@@ -509,7 +509,7 @@ class ListTracesResourceTestCase(TestCase):
         ):
             item = ListTracesResource().request(LLM_METRIC_REQUEST)["items"][0]
         self.assertEqual((item["input"], item["output"]), ("input", "output"))
-        adapt.assert_called_once_with([span], entity_set)
+        adapt.assert_called_once_with([span], entity_set, mock.ANY)
 
     def test_trace_items_query_only_requested_calculation_types(self):
         query = mock.Mock()
@@ -1059,7 +1059,7 @@ class ListToolCallsResourceTestCase(TestCase):
         ]
         application = mock.Mock()
         query = mock.Mock()
-        query.query_trace_tool_calls.return_value = spans
+        query.query_tool_calls.return_value = spans
         with (
             mock.patch("apm_web.llm.resources.Application.objects.get", return_value=application) as get_app,
             mock.patch("apm_web.llm.resources.get_query", return_value=query) as get_query,
@@ -1068,7 +1068,9 @@ class ListToolCallsResourceTestCase(TestCase):
 
         get_app.assert_called_once_with(bk_biz_id=11, app_name="demo")
         get_query.assert_called_once_with(application.build_data_sources.return_value)
-        query.query_trace_tool_calls.assert_called_once_with("trace-1")
+        query.query_tool_calls.assert_called_once_with(
+            group_field="trace_id", group_id="trace-1", offset=0, limit=10000
+        )
         self.assertEqual(result["trace_id"], "trace-1")
         self.assertEqual(result["total"], 3)
         self.assertEqual(
@@ -1090,35 +1092,76 @@ class ListToolCallsResourceTestCase(TestCase):
 
     def test_empty_trace_returns_empty_list(self):
         query = mock.Mock()
-        query.query_trace_tool_calls.return_value = []
+        query.query_tool_calls.return_value = []
         with (
             mock.patch("apm_web.llm.resources.Application.objects.get"),
             mock.patch("apm_web.llm.resources.get_query", return_value=query),
         ):
             result = ListToolCallsResource().request({"bk_biz_id": 11, "app_name": "demo", "trace_id": "trace-1"})
-        self.assertEqual(result, {"trace_id": "trace-1", "total": 0, "tool_calls": []})
+        self.assertEqual(
+            result,
+            {"trace_id": "trace-1", "group_field": "trace_id", "group_id": "trace-1", "total": 0, "tool_calls": []},
+        )
 
     def test_query_failures_are_not_reported_as_empty_trace(self):
         query = mock.Mock()
-        query.query_trace_tool_calls.side_effect = RuntimeError("query failed")
+        query.query_tool_calls.side_effect = RuntimeError("query failed")
         with (
             mock.patch("apm_web.llm.resources.Application.objects.get"),
             mock.patch("apm_web.llm.resources.get_query", return_value=query),
             self.assertRaisesRegex(RuntimeError, "query failed"),
         ):
-            ListToolCallsResource().perform_request({"bk_biz_id": 11, "app_name": "demo", "trace_id": "trace-1"})
+            ListToolCallsResource().request({"bk_biz_id": 11, "app_name": "demo", "trace_id": "trace-1"})
 
-    def test_trace_id_is_required_and_cannot_be_blank(self):
-        for values in ({}, {"trace_id": ""}, {"trace_id": "   "}):
+    def test_trace_or_group_id_is_required(self):
+        for values in ({}, {"trace_id": ""}, {"trace_id": "   "}, {"group_id": "   "}):
             with self.subTest(values=values):
                 serializer = ListToolCallsResource.RequestSerializer(
                     data={"bk_biz_id": 11, "app_name": "demo", **values}
                 )
                 self.assertFalse(serializer.is_valid())
-                self.assertIn("trace_id", serializer.errors)
-        fields = ListToolCallsResource.RequestSerializer().fields
-        self.assertNotIn("limit", fields)
-        self.assertNotIn("offset", fields)
+                self.assertIn("non_field_errors", serializer.errors)
+
+    def test_group_query_defaults_and_pagination(self):
+        query = mock.Mock()
+        query.query_tool_calls.return_value = [{"span_id": "tool-1"}]
+        with (
+            mock.patch("apm_web.llm.resources.Application.objects.get"),
+            mock.patch("apm_web.llm.resources.get_query", return_value=query),
+        ):
+            result = ListToolCallsResource().request(
+                {"bk_biz_id": 11, "app_name": "demo", "group_id": "session-1", "offset": 10, "limit": 5}
+            )
+        query.query_tool_calls.assert_called_once_with(
+            group_field="attributes.gen_ai.conversation.id", group_id="session-1", offset=10, limit=5
+        )
+        self.assertEqual(result["group_id"], "session-1")
+        self.assertEqual(result["total"], 1)
+
+    def test_trace_alias_normalizes_in_serializer(self):
+        serializer = ListToolCallsResource.RequestSerializer(
+            data={
+                "bk_biz_id": 11,
+                "app_name": "demo",
+                "trace_id": "trace-1",
+                "group_field": "attributes.gen_ai.conversation.id",
+                "group_id": "session-1",
+            }
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(serializer.validated_data["group_field"], "trace_id")
+        self.assertEqual(serializer.validated_data["group_id"], "trace-1")
+        self.assertEqual(serializer.validated_data["limit"], 10000)
+        self.assertEqual(serializer.validated_data["offset"], 0)
+
+    def test_explicit_trace_group_and_invalid_pagination(self):
+        base = {"bk_biz_id": 11, "app_name": "demo", "group_field": "trace_id", "group_id": "trace-1"}
+        serializer = ListToolCallsResource.RequestSerializer(data=base)
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        for pagination in ({"offset": -1}, {"limit": 0}, {"limit": 10001}):
+            with self.subTest(pagination=pagination):
+                serializer = ListToolCallsResource.RequestSerializer(data={**base, **pagination})
+                self.assertFalse(serializer.is_valid())
 
     def test_route_uses_existing_application_permissions(self):
         from apm_web.llm.views import LLMViewSet
@@ -1855,13 +1898,14 @@ class ListFlowsResourceTestCase(TestCase):
             flattened = []
             for node in nodes:
                 flattened.append(
-                    {key: value for key, value in node.items() if key not in {"childs", "token_categories"}}
+                    {key: value for key, value in node.items() if key not in {"childs", "token_categories", "tokens"}}
                 )
                 flattened.extend(flatten(node["childs"]))
             return flattened
 
         spans = spans_result["spans"]
         flow = flows_result["traces"][0]["flow"]
+        self.assertGreater(flow[0]["childs"][0]["childs"][0]["tokens"], 0)
         flattened_flow = flatten(flow)
         self.assertEqual(spans_result["total"], 4)
         self.assertEqual(flattened_flow[1:], spans[1:])
@@ -1947,6 +1991,48 @@ class ListFlowsResourceTestCase(TestCase):
                 self.assertEqual([span["span_id"] for span in flow], ["agent"])
                 self.assertEqual([span["span_id"] for span in flow[0]["childs"]], ["tool"])
                 self.assertEqual(flow[0]["childs"][0]["parent_span_id"], "framework")
+
+    def test_deep_flow_preserves_projection_order_and_agent_tokens(self):
+        raw_spans = [{"span_id": "agent", "parent_span_id": ""}]
+        for index in range(1500):
+            raw_spans.append({"span_id": f"task-{index}", "parent_span_id": raw_spans[-1]["span_id"]})
+        raw_spans.extend(
+            [
+                {"span_id": "llm", "parent_span_id": raw_spans[-1]["span_id"], "start_time": 100},
+                {"span_id": "sibling", "parent_span_id": "agent", "start_time": 100},
+            ]
+        )
+        # 隐藏调度节点时只投影到最近的 Agent，保留节点时还要遍历深层执行线汇总 Token。
+        for task_type in (None, "TOOL"):
+            with self.subTest(task_type=task_type):
+                spans = [
+                    {**raw_spans[0], "span_type": "AGENT"},
+                    *({**span, "span_type": task_type} for span in raw_spans[1:-2]),
+                    {**raw_spans[-2], "span_type": "LLM", "attributes": {"gen_ai.usage.input_tokens": 17}},
+                    {**raw_spans[-1], "span_type": "LLM", "attributes": {"gen_ai.usage.input_tokens": 3}},
+                ]
+                builder = FlowBuilder(raw_spans, spans)
+                (agent,) = builder.build()
+                branch, sibling = agent["childs"]
+                self.assertEqual(sibling["span_id"], "sibling")
+                if task_type:
+                    for index in range(1500):
+                        self.assertEqual(branch["span_id"], f"task-{index}")
+                        (branch,) = branch["childs"]
+                self.assertEqual(branch["span_id"], "llm")
+                self.assertEqual(builder.statistics["agent"]["input_tokens"], 20)
+                self.assertEqual(agent["attributes"]["gen_ai.usage.input_tokens"], 20)
+
+    def test_flow_ignores_back_edge_from_duplicate_span_id(self):
+        spans = [
+            {"span_id": "agent", "parent_span_id": "", "span_type": "AGENT"},
+            {"span_id": "tool", "parent_span_id": "agent", "span_type": "TOOL"},
+        ]
+        raw_spans = [*spans, {"span_id": "agent", "parent_span_id": "tool"}]
+        (agent,) = FlowBuilder(raw_spans, spans).build()
+        (tool,) = agent["childs"]
+        self.assertEqual(tool["span_id"], "tool")
+        self.assertEqual(tool["childs"], [])
 
     def test_flow_promotes_supported_children_of_filtered_root(self):
         raw_spans = [
@@ -2292,7 +2378,7 @@ class ListFlowsResourceTestCase(TestCase):
             for index, trace_id in enumerate(("trace-1", "trace-2"), 1)
         ]
         span_query.query_trace_preview.return_value = list(reversed(spans))
-        # 错误来自未参与预览的 Span。
+        # 未参与预览的子 Span 报错，但两轮主 Agent 都有终答。
         span_query.query_trace_errors.return_value = [{"trace_id": "trace-2"}]
         entity_set = mock.Mock(service_names=["agent-service"])
         entity_set.get_system.return_value = {"is_support_llm": True, "product": "default"}
@@ -2350,7 +2436,7 @@ class ListFlowsResourceTestCase(TestCase):
                 (trace["start_time"], trace["end_time"], trace["elapsed_time"]), (index * 100, index * 100 + 50, 50)
             )
             self.assertEqual((trace["conversation_id"], trace["user_id"]), ("session-1", "user-1"))
-            self.assertEqual(trace["status"], "error" if index == 2 else "success")
+            self.assertEqual(trace["status"], "success")
         span_query.query_group_trace_list.assert_called_once_with(
             group_field=group_field,
             group_ids=["session-1"],
@@ -2390,7 +2476,7 @@ class ListFlowsResourceTestCase(TestCase):
             mock.patch("apm_web.llm.resources.Application.objects.get"),
             mock.patch("apm_web.llm.resources.get_query", return_value=span_query),
             mock.patch("apm_web.llm.resources.EntitySet", return_value=entity_set),
-            mock.patch("apm_web.llm.resources.adapt_spans", side_effect=lambda spans, entity: spans),
+            mock.patch("apm_web.llm.resources.adapt_spans", side_effect=lambda spans, entity, main_call: spans),
             mock.patch("apm_web.llm.resources.LLMMetricGroup.handle", autospec=True, side_effect=tokens),
         ):
             result = ListFlowsResource().request(
@@ -2425,7 +2511,7 @@ class ListFlowsResourceTestCase(TestCase):
         for call in span_query.query_trace_preview.call_args_list:
             product = "aidev" if call.args[0] == ["trace-1"] else "default"
             self.assertEqual(tuple(call.args[0]), expected_trace_ids[product])
-            if call.args[0] == ["trace-1"] and call.kwargs["sort"] == ["end_time desc"]:
+            if call.args[0] == ["trace-1"] and call.kwargs["sort"][0] == "end_time desc":
                 operations = [name for name, kind in SPAN_TYPES.items() if kind in {"AGENT", "LLM"}]
                 self.assertEqual(
                     call.kwargs["extra_filter"],

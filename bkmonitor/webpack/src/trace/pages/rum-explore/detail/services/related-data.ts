@@ -94,6 +94,9 @@ export async function getActionRelated(
   detail: IRumRecordDetail
 ): Promise<IRumActionRelated | null> {
   const actionId = String(detail.origin_data?.attributes?.['action.id'] || '');
+  const sessionId = String(detail.origin_data?.attributes?.['session.id'] || '');
+  const viewId = String(detail.origin_data?.attributes?.['view.id'] || '');
+
   const rows = await fetchStatistics(
     context,
     mode,
@@ -102,7 +105,9 @@ export async function getActionRelated(
       cal_type: 'count',
       field: 'attributes.span_type',
       filters: [
-        { key: 'attributes.action.id', operator: 'equal', value: [actionId] },
+        { key: 'attributes.action.ids', operator: 'equal', value: [actionId] },
+        { key: 'attributes.session.id', operator: 'equal', value: [sessionId] },
+        { key: 'attributes.view.id', operator: 'equal', value: [viewId] },
         { key: 'attributes.span_type', operator: 'equal', value: ['resource', 'error', 'long_task'] },
       ],
       group_by: ['attributes.span_type'],
@@ -114,6 +119,8 @@ export async function getActionRelated(
     resourceCount: pick('resource'),
     errorCount: pick('error'),
     longTaskCount: pick('long_task'),
+    relatedSpanTypes: ['resource', 'error', 'long_task'],
+    targetActionId: actionId,
   };
 }
 
@@ -184,9 +191,12 @@ export async function getErrorRelated(
 export async function getLongTaskRelated(
   context: IRumDetailContext,
   mode: RumModeType,
-  actionId: string
+  actionIds: string[],
+  detail: IRumRecordDetail
 ): Promise<IRumLongTaskRelated | null> {
-  if (!actionId) return { actionName: '', actionType: '' };
+  const sessionId = String(detail.origin_data?.attributes?.['session.id'] || '');
+  const viewId = String(detail.origin_data?.attributes?.['view.id'] || '');
+  if (!actionIds.length) return { actionName: '', actionType: '' };
   const res = await rumRecords(
     {
       app_name: context.app_name,
@@ -195,7 +205,16 @@ export async function getLongTaskRelated(
       end_time: context.end_time + 4 * 3600,
       filters: [
         { key: 'attributes.span_type', operator: 'equal', value: ['action'] },
-        { key: 'attributes.action.id', operator: 'equal', value: [actionId] },
+        { key: 'attributes.session.id', operator: 'equal', value: [sessionId] },
+        { key: 'attributes.view.id', operator: 'equal', value: [viewId] },
+        {
+          key: 'attributes.action.id',
+          operator: 'equal',
+          value: actionIds,
+          options: {
+            group_relation: 'OR',
+          },
+        },
       ],
       offset: 0,
       limit: 1,
@@ -220,10 +239,17 @@ export async function getViewRelated(
   mode: RumModeType,
   detail: IRumRecordDetail
 ): Promise<IRumViewRelated | null> {
-  const viewId = String(detail.origin_data?.attributes?.['view.id'] || '');
-  const sessionId = String(
-    detail.overview?.items?.find(item => item.field_name === 'attributes.session.id')?.value ?? ''
-  );
+  /**
+   * View 详情的 view.id / session.id 落在 origin_data.attributes（ViewSpec 声明的原始字段），
+   * 公共信息项（overview.items）不包含 session.id，仅作兜底；两处都缺失时才不请求。
+   */
+  const readId = (field: string): string => {
+    const fromOrigin = detail.origin_data?.attributes?.[field.replace('attributes.', '')];
+    const fromOverview = detail.overview?.items?.find(item => item.field_name === field)?.value;
+    return String(fromOrigin || fromOverview || '');
+  };
+  const viewId = readId('attributes.view.id');
+  const sessionId = readId('attributes.session.id');
   if (!viewId || !sessionId) return null;
   const timeRange = { start_time: context.end_time - 86400, end_time: context.end_time + 86400 };
   const baseFilters: IRumFilter[] = [

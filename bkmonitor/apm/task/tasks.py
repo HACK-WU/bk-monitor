@@ -14,14 +14,19 @@ import datetime
 import logging
 import time
 import traceback
+from collections import defaultdict
 from typing import Any
 
+from celery import current_task
 from django.conf import settings
-from django.db.models import Q, Value
+from django.db.models import Case, F, OuterRef, Q, Subquery, Value, When
 from django.utils import timezone
 from opentelemetry.trace import get_current_span
 
+from alarm_backends.core.lock.service_lock import renewing_redis_lock
 from alarm_backends.service.scheduler.app import app
+from api.unify_query.query_user import backend_query_batch
+from apm.constants import ApmCacheType
 from apm.core.application_config import ApplicationConfig
 from apm.core.cluster_config import BkCollectorInstaller
 from apm.core.discover.base import DiscoverContainer, TopoHandler
@@ -33,6 +38,7 @@ from apm.core.handlers.apm_cache_handler import ApmCacheHandler
 from apm.core.handlers.bk_data.tail_sampling import TailSamplingFlow
 from apm.core.handlers.bk_data.virtual_metric import VirtualMetricFlow
 from apm.core.handlers.profile.active_profiling import ActiveProfilingConsulHandler, ActiveProfilingNodeManHandler
+from apm.core.handlers.query.builder import QueryConfigBuilder, UnifyQuerySet
 from apm.core.handlers.trace_index_set import TraceScopeIndexSetHandler
 from apm.core.platform_config import PlatformConfig
 from apm.models import (
@@ -43,12 +49,15 @@ from apm.models import (
     MetricDataSource,
     ProfileDataSource,
     QpsConfig,
+    TraceDataSource,
 )
+from apm.task import DISCOVERY_SCHEDULED_AT, TOPO_DISCOVER_TASK_NAME
 from apm.utils.report_event import EventReportHelper
-from bkmonitor.utils.tenant import bk_biz_id_to_bk_tenant_id, set_local_tenant_id
+from bkmonitor.utils.tenant import bk_biz_id_to_bk_tenant_id, get_local_tenant_id, set_local_tenant_id
 from bkmonitor.utils.user import get_user_display_name
-from constants.apm import TelemetryDataType
+from constants.apm import OtlpKey, TelemetryDataType
 from constants.common import DEFAULT_TENANT_ID
+from constants.data_source import DataSourceLabel, DataTypeLabel
 from core.drf_resource import api
 from core.errors.alarm_backends import LockError
 
@@ -56,6 +65,7 @@ logger = logging.getLogger("apm")
 
 
 @app.task(bind=True, ignore_result=True, queue="celery_cron")
+@backend_query_batch()
 def handler(self, bk_biz_id, app_name):
     start: float = time.monotonic()
     started_at: float = time.time()
@@ -75,7 +85,22 @@ def handler(self, bk_biz_id, app_name):
         if not topo_handler.is_valid():
             status = "skipped"
             return
-        status = "success" if topo_handler.discover() else "partial"
+        lock_key: str = (
+            f"apm.tasks.topo.discover.app.{settings.PLATFORM}.{settings.ENVIRONMENT}.{bk_biz_id}.{app_name}.lock"
+        )
+        lock = ApmCacheHandler.get_redis_client().lock(lock_key, timeout=60, thread_local=False)
+        with renewing_redis_lock(lock, lock.timeout) as lease:
+            if lease is None:
+                logger.info(
+                    "[trace_discovery] event=skipped bk_biz_id=%s app_name=%s task_id=%s reason=app_lock_held",
+                    bk_biz_id,
+                    app_name,
+                    task_id,
+                )
+                status = "skipped"
+                return
+            discover_ok = topo_handler.discover()
+        status = "success" if discover_ok else "partial"
     except Exception:
         logger.exception(
             "[trace_discovery] event=failed bk_biz_id=%s app_name=%s task_id=%s",
@@ -95,57 +120,183 @@ def handler(self, bk_biz_id, app_name):
         )
 
 
-def topo_discover_cron():
-    # 10分钟刷新一次
-    interval = 10
-    current_time = timezone.now()
-    interval_quick = settings.APM_APPLICATION_QUICK_REFRESH_INTERVAL
-    slug_quick = current_time.minute % interval_quick
-    slug = current_time.minute % interval
-    ebpf_application_ids = [e["application_id"] for e in EbpfApplicationConfig.objects.all().values("application_id")]
-    to_be_refreshed = list(
-        ApmApplication.objects.filter(Q(is_enabled=True) & ~Q(id__in=ebpf_application_ids)).values_list(
-            "bk_biz_id", "app_name", "id", "create_time"
+def query_shared_rts_by_app_ids(app_ids: list[int]) -> dict[int, str]:
+    """批量查询应用首条 Trace 数据源绑定的共享结果表名。"""
+    # 对齐 trace_datasource.first() 语义：先按 pk 升序取首条数据源，再判定是否绑定共享表。
+    first_shared_rt = (
+        TraceDataSource.objects.filter(
+            bk_biz_id=OuterRef("bk_biz_id"),
+            app_name=OuterRef("app_name"),
         )
+        .order_by("pk")
+        .values_list(Case(When(shared_datasource_id__isnull=False, then=F("result_table_id"))))[:1]
     )
-    for application in to_be_refreshed:
-        bk_biz_id, app_name, app_id, create_time = application
-        # 新应用仍保留快速发现频率，未命中本轮的应用不访问 Redis 锁。
-        is_quick: bool = (current_time - create_time) < datetime.timedelta(
-            minutes=settings.APM_APPLICATION_QUICK_REFRESH_DELTA
+    rows = ApmApplication.objects.filter(pk__in=app_ids).values_list("id", Subquery(first_shared_rt))
+    return {app_id: shared_rt for app_id, shared_rt in rows if shared_rt}
+
+
+def _probe_shared_rt_latest_end_us(rt_id: str, candidate_names: list[str], probe_now: int) -> dict[str, int]:
+    """跨业务聚合共享表候选 app_name 最近 1 小时的最大 end_time（微秒）。"""
+    start_ms = (probe_now - TopoHandler.FALLBACK_MAX_LOOKBACK_SECONDS) * 1000
+    end_ms = probe_now * 1000
+    q = (
+        QueryConfigBuilder((DataTypeLabel.LOG, DataSourceLabel.BK_APM))
+        .table(rt_id)
+        .time_field(OtlpKey.END_TIME)
+        .filter(app_name__eq=candidate_names)
+        .metric(field=OtlpKey.END_TIME, method="MAX", alias="a")
+        .group_by("app_name")
+    )
+    queryset = (
+        UnifyQuerySet()
+        .add_query(q)
+        .time_agg(False)
+        .time_align(False)
+        .instant()
+        .start_time(start_ms)
+        .end_time(end_ms)
+        .limit(len(candidate_names))
+    )
+    # 跨业务聚合不绑定单业务 bk_biz_id，需注入默认租户上下文以构造 UQ 请求头。
+    previous_tenant = get_local_tenant_id()
+    try:
+        set_local_tenant_id(DEFAULT_TENANT_ID)
+        records = list(queryset)
+    finally:
+        set_local_tenant_id(previous_tenant)
+
+    return {record["app_name"]: int(record["_result_"]) for record in records}
+
+
+def _get_idle_shared_app_ids(
+    client: Any,
+    due_apps: list[tuple[int, str, int]],
+    probe_now: int,
+) -> set[int]:
+    """按共享结果表探活本轮待派发应用，返回确认静默的 app_id 集合。"""
+    shared_rts_by_id: dict[int, str] = query_shared_rts_by_app_ids([app_id for _, _, app_id in due_apps])
+    probe_groups: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
+    for item in due_apps:
+        if shared_rt := shared_rts_by_id.get(item[2]):
+            probe_groups[shared_rt].append(item)
+
+    lower_bound: int = probe_now - TopoHandler.FALLBACK_MAX_LOOKBACK_SECONDS
+    recent_window_start: int = probe_now - TopoHandler.TRACE_ID_LOOKBACK_SECONDS
+    idle_app_ids: set[int] = set()
+    for rt_id, items in probe_groups.items():
+        raw_checkpoints: list[bytes | str | None] = client.mget(
+            [
+                ApmCacheHandler.get_cache_key(ApmCacheType.TRACE_DISCOVERY_CHECK, bk_biz_id, app_name)
+                for bk_biz_id, app_name, _ in items
+            ]
         )
-        refresh_interval: int = interval_quick if is_quick else interval
-        if app_id % refresh_interval != (slug_quick if is_quick else slug):
+        unique_names: list[str] = list(dict.fromkeys(app_name for _, app_name, _ in items))
+        latest_end_by_name: dict[str, int] = _probe_shared_rt_latest_end_us(rt_id, unique_names, probe_now)
+        for (_, app_name, app_id), raw_ckpt in zip(items, raw_checkpoints):
+            # 与 TopoHandler.discover() 常规窗口和兜底窗口取并集，窗口内无数据即本轮发现必然空跑。
+            threshold_us: int = min(recent_window_start, max(int(raw_ckpt or 0), lower_bound)) * 1_000_000
+            if latest_end_by_name.get(app_name, 0) < threshold_us:
+                idle_app_ids.add(app_id)
+    return idle_app_ids
+
+
+def topo_discover_cron():
+    started_at = timezone.now()
+    parent = current_task if current_task and current_task.name == TOPO_DISCOVER_TASK_NAME else None
+    headers = (parent.request.headers or {}) if parent else {}
+    scheduled_at = headers.get(DISCOVERY_SCHEDULED_AT, started_at.timestamp())
+    scheduled_time = datetime.datetime.fromtimestamp(scheduled_at, tz=started_at.tzinfo).replace(
+        second=0, microsecond=0
+    )
+    try:
+        _dispatch_discovery_round(scheduled_time, started_at)
+    except Exception as exc:
+        if parent and not parent.request.called_directly:
+            raise parent.retry(exc=exc, countdown=30, headers={**headers, DISCOVERY_SCHEDULED_AT: scheduled_at})
+        raise
+
+
+def _dispatch_discovery_round(scheduled_time: datetime.datetime, started_at: datetime.datetime) -> None:
+    interval_quick = settings.APM_APPLICATION_QUICK_REFRESH_INTERVAL
+    quick_age = datetime.timedelta(minutes=settings.APM_APPLICATION_QUICK_REFRESH_DELTA)
+    ebpf_application_ids = [e["application_id"] for e in EbpfApplicationConfig.objects.all().values("application_id")]
+    applications = ApmApplication.objects.filter(Q(is_enabled=True) & ~Q(id__in=ebpf_application_ids)).values_list(
+        "bk_biz_id", "app_name", "id", "create_time"
+    )
+    due = []
+    for bk_biz_id, app_name, app_id, create_time in applications:
+        # 新应用仍保留快速发现频率，未命中本轮的应用不访问 Redis 锁。
+        if create_time > scheduled_time:
             continue
+        is_quick = scheduled_time - create_time < quick_age
+        refresh_interval = interval_quick if is_quick else 10
+        if app_id % refresh_interval == scheduled_time.minute % refresh_interval:
+            due.append((bk_biz_id, app_name, app_id))
+    if not due:
+        return
+
+    round_minute = int(scheduled_time.timestamp() // 60)
+    key = f"apm.tasks.topo.discover.{settings.PLATFORM}.{settings.ENVIRONMENT}.{round_minute}"
+    client = ApmCacheHandler.get_redis_client()
+    lock = client.lock(f"{key}.lock", timeout=60, thread_local=False)
+    with renewing_redis_lock(lock, lock.timeout) as check_lease:
+        if check_lease is None:
+            raise LockError(msg=f"topology discovery round {round_minute} is being dispatched")
+        sent = {int(app_id) for app_id in client.smembers(key)}
         try:
-            apm_cache_handler = ApmCacheHandler()
-            with apm_cache_handler.distributed_lock("topo_discover", app_id=app_id):
+            idle_app_ids: set[int] = _get_idle_shared_app_ids(
+                client, [item for item in due if item[2] not in sent], int(time.time())
+            )
+        except Exception:
+            # 探活仅用于跳过空跑，失败时本轮回退为全部派发。
+            logger.exception("[trace_discovery] event=probe_shared_rt_failed round=%s", round_minute)
+            idle_app_ids = set()
+        skipped = 0
+        idle_skipped = 0
+        last_error = None
+        for bk_biz_id, app_name, app_id in due:
+            if app_id in sent:
+                skipped += 1
+                continue
+            if app_id in idle_app_ids:
+                idle_skipped += 1
+                continue
+            check_lease()
+            try:
                 enqueued_at: float = time.time()
                 task = handler.apply_async(args=(bk_biz_id, app_name), headers={"discovery_enqueued_at": enqueued_at})
-                logger.info(
-                    "[trace_discovery] event=dispatched bk_biz_id=%s app_name=%s task_id=%s dispatch_delay_s=%.3f",
-                    bk_biz_id,
-                    app_name,
-                    task.id,
-                    enqueued_at - current_time.timestamp(),
+            except Exception as exc:
+                last_error = exc
+                logger.exception(
+                    "[trace_discovery] event=dispatch_failed bk_biz_id=%s app_name=%s", bk_biz_id, app_name
                 )
-        except LockError:
+                continue
+            # 与发布确认逐条对应，重试时只补本轮尚未派发的应用。TTL 覆盖父任务最长有效期。
+            with client.pipeline() as pipe:
+                pipe.sadd(key, app_id)
+                pipe.expire(key, 3600)
+                pipe.execute()
             logger.info(
-                "[trace_discovery] event=dispatch_skipped reason=locked bk_biz_id=%s app_name=%s",
+                "[trace_discovery] event=dispatched bk_biz_id=%s app_name=%s task_id=%s dispatch_delay_s=%.3f round=%s",
                 bk_biz_id,
                 app_name,
+                task.id,
+                enqueued_at - started_at.timestamp(),
+                round_minute,
             )
-            continue
-        except Exception:
-            logger.exception(
-                "[trace_discovery] event=dispatch_failed bk_biz_id=%s app_name=%s",
-                bk_biz_id,
-                app_name,
-            )
-            raise
+        logger.info(
+            "[trace_discovery] event=dispatch_round round=%s due=%s already_sent=%s idle_skipped=%s",
+            round_minute,
+            len(due),
+            skipped,
+            idle_skipped,
+        )
+        if last_error:
+            raise last_error
 
 
 @app.task(ignore_result=True, queue="celery_cron")
+@backend_query_batch()
 def datasource_discover_handler(
     datasource: MetricDataSource | LogDataSource,
     interval: int,
@@ -188,16 +339,21 @@ def datasource_discover_cron() -> None:
         }
         for key, datasource in datasource_mapping.items():
             app_id: int = valid_application_mapping[key]["id"]
+            # 未命中本轮的应用不访问 Redis 锁
+            if app_id % interval != slug:
+                continue
             try:
                 apm_cache_handler = ApmCacheHandler()
                 with apm_cache_handler.distributed_lock("datasource_discover", app_id=app_id):
-                    if app_id % interval == slug:
-                        logger.info(f"[datasource_discover_cron] delay {data_type} task for app_id: {app_id}")
-                        datasource_discover_handler.delay(
-                            datasource, interval, current_timestamp - interval * 60, data_type
-                        )
+                    logger.info(f"[datasource_discover_cron] delay {data_type} task for app_id: {app_id}")
+                    datasource_discover_handler.delay(
+                        datasource, interval, current_timestamp - interval * 60, data_type
+                    )
             except LockError:
                 logger.info(f"skipped: [datasource_discover_cron] already running. app_id: {app_id}")
+                continue
+            except Exception:
+                logger.exception(f"[datasource_discover_cron] dispatch {data_type} task failed for app_id: {app_id}")
                 continue
 
 
@@ -283,6 +439,26 @@ def create_or_update_tail_sampling(trace_datasource, data, operator=None):
         )
     except Exception as e:  # noqa
         EventReportHelper.report(f"应用：({bk_biz_id}){app_name} 开启尾部采样失败，操作人：{operator_display_name}")
+
+
+@app.task(ignore_result=True, queue="celery_cron")
+def sync_tail_sampling_es_storage(bk_biz_id, app_name):
+    """存储配置变更后，让尾部采样 Flow 的 ES 写入目标跟随 Trace 结果表当前集群"""
+    if settings.ENABLE_MULTI_TENANT_MODE:
+        set_local_tenant_id(bk_biz_id_to_bk_tenant_id(bk_biz_id))
+    trace_datasource = TraceDataSource.objects.filter(bk_biz_id=bk_biz_id, app_name=app_name).first()
+    if not trace_datasource or not TailSamplingFlow.should_sync_v4_es_storage(bk_biz_id, app_name):
+        return
+
+    flow = TailSamplingFlow(trace_datasource, {})
+    try:
+        switched = flow.sync_v4_es_storage()
+        if switched:
+            before, after = switched
+            EventReportHelper.report(f"应用：({bk_biz_id}){app_name} 尾部采样 Flow 已切换存储集群：{before} -> {after}")
+    except Exception as e:  # noqa
+        flow.logger.exception(f"sync tail sampling es storage failed: {e}")
+        EventReportHelper.report(f"应用：({bk_biz_id}){app_name} 尾部采样 Flow 切换存储集群失败")
 
 
 @app.task(ignore_result=True, queue="celery_cron")
@@ -442,6 +618,7 @@ def create_application_async(application_id, storage_config, options, cur_retry_
 
 
 @app.task(ignore_result=True, queue="celery_cron")
+@backend_query_batch()
 def bmw_task_cron():
     """
     定时检测所有应用的 BMW 预计算任务是否正常运行

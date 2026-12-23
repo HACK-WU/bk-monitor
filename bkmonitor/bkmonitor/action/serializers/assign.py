@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Tencent is pleased to support the open source community by making 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
 Copyright (C) 2017-2025 Tencent. All rights reserved.
@@ -8,14 +7,17 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 """
+
 import re
 
+from django.db import router, transaction
 from django.utils.translation import gettext as _
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
+from bkmonitor.action.assign_compat import AI_NOISE_GUARD, decode_ai_noise_rule, encode_ai_noise_rule
 from bkmonitor.models import AlertAssignGroup, AlertAssignRule
-from constants.action import GLOBAL_BIZ_ID, ActionPluginType, UserGroupType
+from constants.action import GLOBAL_BIZ_ID, ActionPluginType, AssignActionType, NoiseScope, UserGroupType
 from constants.alert import AlertAssignSeverity
 from constants.strategy import DATALINK_SOURCE
 
@@ -36,6 +38,8 @@ class ConditionSerializer(serializers.Serializer):
 
     def validate_field(self, value):
         cleaned_value = CONDITION_FIELD_GROUP_PREFIX_REGEX.sub("", value, count=1)
+        if cleaned_value == AI_NOISE_GUARD["field"]:
+            raise ValidationError(_("规则包含内部兼容字段，请使用新版接口重新读取"))
         # 剥离后为空说明 field 本身就只有一个方括号片段，保留原值交由后续匹配处理，避免产生空字段
         return cleaned_value or value
 
@@ -62,7 +66,7 @@ class UpgradeConfigSerializer(serializers.Serializer):
 
     def to_internal_value(self, data):
         self.initial_data = data
-        return super(UpgradeConfigSerializer, self).to_internal_value(data)
+        return super().to_internal_value(data)
 
     def validate_user_groups(self, value):
         if self.initial_data.get("is_enabled") and not value:
@@ -77,7 +81,7 @@ class UpgradeConfigSerializer(serializers.Serializer):
 
 class UpgradeConfigField(serializers.JSONField):
     def run_validators(self, value):
-        super(UpgradeConfigField, self).run_validators(value)
+        super().run_validators(value)
         if value:
             upgrade_slz = UpgradeConfigSerializer(data=value)
             upgrade_slz.is_valid(raise_exception=True)
@@ -91,13 +95,116 @@ class AssignActionSerializer(serializers.Serializer):
     action_id = serializers.IntegerField(label="套餐ID", required=False)
     is_enabled = serializers.BooleanField(label="是否生效", default=True)
 
+    def to_representation(self, instance):
+        # 扩展动作由规则序列化器统一投影为 dispatch_config，保留其专属字段。
+        if instance["action_type"] in (AssignActionType.AI_ANALYSIS, AssignActionType.NOISE):
+            return instance
+        return super().to_representation(instance)
+
+
+class ChatIDsField(serializers.ListField):
+    child = serializers.CharField()
+
+    def to_internal_value(self, data):
+        if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+            raise ValidationError(_("群 ID 必须为字符串列表"))
+        return list(dict.fromkeys(super().to_internal_value(data)))
+
+
+class AIAnalysisSerializer(serializers.Serializer):
+    # 旧用户组配置只接受原样回存，必须在拿到原规则后再校验。
+    user_groups = serializers.ListField(
+        label="分析结果通知组", child=serializers.IntegerField(min_value=1), required=False
+    )
+    alert_chat_ids = ChatIDsField(label="告警分析群", allow_empty=False, required=False)
+    incident_chat_ids = ChatIDsField(label="故障分析群", allow_empty=False, required=False)
+
+    def validate(self, attrs):
+        if "alert_chat_ids" in attrs or "incident_chat_ids" in attrs:
+            if "user_groups" in attrs or not (attrs.get("alert_chat_ids") and attrs.get("incident_chat_ids")):
+                raise ValidationError(_("请同时配置告警分析群和故障分析群，不能混用告警组"))
+        return attrs
+
+
+class DispatchConfigSerializer(serializers.Serializer):
+    ai_analysis = AIAnalysisSerializer(label="AI 分析", allow_null=True, default=None)
+    noise = serializers.BooleanField(label="标记为噪声", default=False)
+    noise_scopes = serializers.ListField(
+        label="降噪方向", child=serializers.ChoiceField(choices=NoiseScope.ALL), allow_empty=False, required=False
+    )
+    noise_remark = serializers.CharField(label="噪声规则备注", required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        if "noise_scopes" in attrs and not attrs.get("noise"):
+            raise ValidationError(_("请先开启标记为噪声"))
+        return attrs
+
+
+def split_dispatch_actions(actions):
+    ordinary = []
+    dispatch = {"ai_analysis": None, "noise": False}
+    for action in actions:
+        action_type = action["action_type"]
+        if action_type == AssignActionType.AI_ANALYSIS:
+            if action.get("is_enabled"):
+                dispatch["ai_analysis"] = {
+                    key: action[key] for key in ("user_groups", "alert_chat_ids", "incident_chat_ids") if key in action
+                }
+        elif action_type == AssignActionType.NOISE:
+            dispatch["noise"] = bool(action.get("is_enabled"))
+            if dispatch["noise"]:
+                dispatch["noise_scopes"] = list(action.get("noise_scopes", NoiseScope.ALL))
+            if dispatch["noise"] and action.get("remark"):
+                dispatch["noise_remark"] = action["remark"]
+        else:
+            ordinary.append(action)
+    return ordinary, dispatch
+
+
+def normalize_rule_actions(rule, existing_actions=(), existing_user_groups=()):
+    """合并客户端显式提交的配置与已存规则，生成缓存和匹配器共用的 actions。"""
+    rule = rule.copy()
+    ordinary, existing = split_dispatch_actions(existing_actions)
+    if "actions" in rule:
+        # PATCH 会跳过嵌套字段的默认值，但替换整个动作列表时其启用默认值仍为 True。
+        ordinary = [{"is_enabled": True, **action} for action in rule["actions"]]
+    dispatch = rule.pop("dispatch_config", existing)
+    ai_analysis = dispatch.get("ai_analysis")
+    if ai_analysis is not None and "alert_chat_ids" not in ai_analysis and ai_analysis != existing["ai_analysis"]:
+        raise ValidationError({"dispatch_config": _("请同时配置告警分析群和故障分析群")})
+    noise = dispatch.get("noise", False)
+    ordinary_enabled = any(action.get("is_enabled", True) for action in ordinary)
+    if noise and (ordinary_enabled or ai_analysis is not None):
+        raise ValidationError({"dispatch_config": _("噪声不能与其他处理方式同时启用")})
+    if not rule.get("user_groups", existing_user_groups) and (ordinary_enabled or (ai_analysis is None and not noise)):
+        raise ValidationError({"user_groups": _("请配置告警组")})
+
+    actions = list(ordinary)
+    if ai_analysis is not None:
+        actions.append({"action_type": AssignActionType.AI_ANALYSIS, "is_enabled": True, **ai_analysis})
+    if noise:
+        # 老表单省略方向时保留原选择，防止单向被扩大成双向。
+        scopes = dispatch.get("noise_scopes", existing.get("noise_scopes", NoiseScope.ALL))
+        noise_action = {
+            "action_type": AssignActionType.NOISE,
+            "is_enabled": True,
+            "noise_scopes": [scope for scope in NoiseScope.ALL if scope in scopes],
+        }
+        if dispatch.get("noise_remark"):
+            noise_action["remark"] = dispatch["noise_remark"]
+        actions.append(noise_action)
+    rule.setdefault("user_groups", list(existing_user_groups))
+    rule["actions"] = actions
+    return rule
+
 
 class BaseAlertAssignRuleSlz(serializers.Serializer):
     id = serializers.IntegerField(label="主键ID", required=False)
     is_enabled = serializers.BooleanField(label="是否生效", required=False, default=False)
-    user_groups = serializers.ListField(label="告警组", child=serializers.IntegerField(), required=True, allow_empty=False)
+    user_groups = serializers.ListField(label="告警组", child=serializers.IntegerField(), required=False)
     conditions = serializers.ListField(label="分派条件", child=ConditionSerializer(), required=True, allow_empty=False)
     actions = serializers.ListField(label="分派动作", child=AssignActionSerializer(), required=False)
+    dispatch_config = DispatchConfigSerializer(label="分派处理配置", required=False)
     alert_severity = serializers.ChoiceField(
         label="告警级别",
         default=AlertAssignSeverity.KEEP,
@@ -126,10 +233,40 @@ class AssignRuleSlz(serializers.ModelSerializer, BaseAlertAssignRuleSlz):
             "user_groups",
             "conditions",
             "actions",
+            "dispatch_config",
             "alert_severity",
             "additional_tags",
             "user_type",
         )
+
+    def validate(self, attrs):
+        if self.instance is None:
+            return normalize_rule_actions(attrs)
+        self._normalize_update(self.instance, attrs)
+        return attrs
+
+    @staticmethod
+    def _normalize_update(instance, attrs):
+        # PATCH 可以只切换方向或只修改条件，两者须基于同一份原规则重新编码。
+        current = decode_ai_noise_rule({"actions": instance.actions, "conditions": instance.conditions})
+        return normalize_rule_actions(
+            {"conditions": current["conditions"], **attrs}, current["actions"], instance.user_groups
+        )
+
+    def create(self, validated_data):
+        return super().create(encode_ai_noise_rule(validated_data))
+
+    def update(self, instance, validated_data):
+        # 旧客户端只更新普通动作，在持锁的最新配置上合并，保留同时提交的扩展配置。
+        with transaction.atomic(using=router.db_for_write(AlertAssignRule)):
+            instance = AlertAssignRule.objects.select_for_update().get(pk=instance.pk)
+            return super().update(instance, encode_ai_noise_rule(self._normalize_update(instance, validated_data)))
+
+    def to_representation(self, instance):
+        data = decode_ai_noise_rule(super().to_representation(instance))
+        if not self.context.get("for_match"):
+            data["actions"], data["dispatch_config"] = split_dispatch_actions(data["actions"])
+        return data
 
     def validate_actions(self, value):
         for action in value:
@@ -179,11 +316,12 @@ class AssignGroupSlz(serializers.ModelSerializer):
         if self.instance and self.instance == DATALINK_SOURCE:
             # 数据链路内置策略无法修改
             raise ValidationError(detail="Edit datalink builtin rules is forbidden")
-        return super(AssignGroupSlz, self).validate(attrs)
+        return super().validate(attrs)
 
     def to_representation(self, instance):
-        data = super(AssignGroupSlz, self).to_representation(instance)
+        data = super().to_representation(instance)
         data["edit_allowed"] = False if instance.source == DATALINK_SOURCE else True
+        data["dispatch_config_version"] = 2
         return data
 
 
@@ -196,7 +334,7 @@ class BatchAssignRulesSlz(serializers.Serializer):
 
     def to_internal_value(self, data):
         self.initial_data = data
-        internal_data = super(BatchAssignRulesSlz, self).to_internal_value(data)
+        internal_data = super().to_internal_value(data)
         for rule in internal_data["rules"]:
             rule.update(
                 {
@@ -246,6 +384,30 @@ class BatchAssignRulesSlz(serializers.Serializer):
                     raise ValidationError(detail=_("通知升级的用户组不能包含第一次接收告警的用户组"))
         return value
 
+    @staticmethod
+    def normalize_rules(rules, group_id, *, bk_biz_id=None, lock=False):
+        # 即使表单提交了全部字段，兼容旧 AI 和单向降噪时也要与同业务同组的原值核对。
+        rule_ids = [rule["id"] for rule in rules if rule.get("id")]
+        queryset = AlertAssignRule.objects.filter(assign_group_id=group_id, id__in=rule_ids)
+        if bk_biz_id is not None:
+            queryset = queryset.filter(bk_biz_id=bk_biz_id)
+        if lock:
+            queryset = queryset.select_for_update()
+        existing_actions = (
+            {row["id"]: decode_ai_noise_rule(row)["actions"] for row in queryset.values("id", "actions", "conditions")}
+            if rule_ids
+            else {}
+        )
+        return [normalize_rule_actions(rule, existing_actions.get(rule.get("id"), ())) for rule in rules]
+
+    def validate(self, attrs):
+        return {
+            **attrs,
+            "rules": self.normalize_rules(
+                attrs["rules"], attrs.get("assign_group_id"), bk_biz_id=attrs.get("bk_biz_id")
+            ),
+        }
+
 
 class BatchSaveAssignRulesSlz(BatchAssignRulesSlz):
     priority = serializers.IntegerField(label="优先级", required=True)
@@ -259,53 +421,62 @@ class BatchSaveAssignRulesSlz(BatchAssignRulesSlz):
             raise ValidationError(detail="Edit datalink builtin rules is forbidden")
         return value
 
+    def validate(self, attrs):
+        group_id = attrs.get("assign_group_id")
+        if group_id and not AlertAssignGroup.objects.filter(id=group_id, bk_biz_id=attrs["bk_biz_id"]).exists():
+            raise ValidationError(detail="Assign group does not exist in target business")
+        # 保留哪些字段由客户端显式提交，写入时用最新的规则配置再次合并。
+        super().validate(attrs)
+        return attrs
+
+    @staticmethod
+    def save_rules(group, rules):
+        new_rules = []
+        existed_rules = []
+        for rule in BatchAssignRulesSlz.normalize_rules(rules, group.id, bk_biz_id=group.bk_biz_id, lock=True):
+            rule = encode_ai_noise_rule(rule)
+            rule_id = rule.pop("id", None)
+            rule["assign_group_id"] = group.id
+            rule["bk_biz_id"] = group.bk_biz_id
+            if rule_id:
+                existed_rules.append(rule_id)
+                AlertAssignRule.objects.filter(id=rule_id, assign_group_id=group.id, bk_biz_id=group.bk_biz_id).update(
+                    **rule
+                )
+                continue
+            new_rules.append(AlertAssignRule(**rule))
+        group_rules = AlertAssignRule.objects.filter(assign_group_id=group.id, bk_biz_id=group.bk_biz_id)
+        aborted_rules = list(group_rules.exclude(id__in=existed_rules).values_list("id", flat=True))
+        if aborted_rules:
+            group_rules.filter(id__in=aborted_rules).delete()
+        AlertAssignRule.objects.bulk_create(new_rules)
+        return {
+            "bk_biz_id": group.bk_biz_id,
+            "assign_group_id": group.id,
+            "rules": list(group_rules.values_list("id", flat=True)),
+            "aborted_rules": aborted_rules,
+        }
+
     @staticmethod
     def save(validated_data):
         """
         保存分派告警组和规则
         """
-        new_rules = []
-        existed_rules = []
-        group_id = validated_data.get("assign_group_id")
-        if group_id:
-            group = AlertAssignGroup.objects.get(id=group_id)
-            group.name = validated_data["name"]
-            group.priority = validated_data["priority"]
-            group.hash = ""
-            group.snippet = ""
-            group.save()
-        else:
-            group = AlertAssignGroup.objects.create(
-                name=validated_data["name"],
-                priority=validated_data["priority"],
-                bk_biz_id=validated_data["bk_biz_id"],
-            )
-            group_id = group.id
-
-        for rule in validated_data["rules"]:
-            rule_id = rule.pop("id", None)
-            rule["assign_group_id"] = group_id
-            rule["bk_biz_id"] = group.bk_biz_id
-            if rule_id:
-                existed_rules.append(rule_id)
-                AlertAssignRule.objects.filter(id=rule_id, assign_group_id=group_id).update(**rule)
-                continue
-            new_rules.append(AlertAssignRule(**rule))
-        aborted_rules = list(
-            AlertAssignRule.objects.filter(assign_group_id=group_id)
-            .exclude(id__in=existed_rules)
-            .values_list("id", flat=True)
-        )
-        if aborted_rules:
-            # 删除掉已有的废弃的规则
-            AlertAssignRule.objects.filter(assign_group_id=group_id, id__in=aborted_rules).delete()
-
-        AlertAssignRule.objects.bulk_create(new_rules)
-
-        new_rules = AlertAssignRule.objects.filter(assign_group_id=group_id).values_list("id", flat=True)
-        return {
-            "bk_biz_id": validated_data["bk_biz_id"],
-            "assign_group_id": group_id,
-            "rules": list(new_rules),
-            "aborted_rules": aborted_rules,
-        }
+        with transaction.atomic(using=router.db_for_write(AlertAssignGroup)):
+            group_id = validated_data.get("assign_group_id")
+            if group_id:
+                group = AlertAssignGroup.objects.select_for_update().get(
+                    id=group_id, bk_biz_id=validated_data["bk_biz_id"]
+                )
+                group.name = validated_data["name"]
+                group.priority = validated_data["priority"]
+                group.hash = ""
+                group.snippet = ""
+                group.save()
+            else:
+                group = AlertAssignGroup.objects.create(
+                    name=validated_data["name"],
+                    priority=validated_data["priority"],
+                    bk_biz_id=validated_data["bk_biz_id"],
+                )
+            return BatchSaveAssignRulesSlz.save_rules(group, validated_data["rules"])

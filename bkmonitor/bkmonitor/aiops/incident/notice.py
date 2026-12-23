@@ -9,21 +9,33 @@ specific language governing permissions and limitations under the License.
 """
 
 import logging
+import re
 import time
 from datetime import datetime
 from urllib.parse import quote, urlencode
 
 import arrow
+from markupsafe import Markup
 from django.conf import settings
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from bkmonitor.documents.alert import AlertDocument
-from bkmonitor.documents.incident import IncidentDocument
+from bkmonitor.documents.incident import IncidentDocument, incident_extra_info
+from bkmonitor.aiops.incident.delivery import dispatch_once, digest
+from bkmonitor.aiops.incident.ownership import normalize_host_owners
 from bkmonitor.utils.send import IncidentSender
 from constants.action import NoticeWay
 from constants.alert import EventStatus
-from constants.incident import IncidentStatus, IncidentLevel, IncidentOperationType
+from constants.incident import (
+    ASSIGNEE_SOURCE_KEY,
+    BKFARA_NOTICE_SOURCE,
+    CMDB_HOST_ASSIGNEE_SOURCE,
+    IncidentLevel,
+    IncidentOperationType,
+    IncidentStatus,
+    NOTICE_SOURCE_KEY,
+)
 from core.drf_resource import api
 from core.errors.alert import AlertNotFoundError
 
@@ -143,6 +155,15 @@ class IncidentNoticeHelper:
             else link_incident_name
         )
 
+        markdown = kwargs.get("notice_way") in getattr(settings, "MD_SUPPORTED_NOTICE_WAYS", [NoticeWay.WX_BOT])
+        if markdown:
+            incident_display_name = cls.escape_markdown_text(incident_display_name)
+            link_incident_display_name = cls.escape_markdown_text(link_incident_display_name)
+            incident_key_alias = cls.escape_markdown_text(incident_key_alias)
+            from_value = cls.escape_markdown_text(from_value)
+            to_value = cls.escape_markdown_text(to_value)
+            merge_alert_count = cls.escape_markdown_text(merge_alert_count) if merge_alert_count else None
+
         # 构建故障详情URL
         url = cls._get_incident_url(incident)
         link_incident_url = (
@@ -201,7 +222,8 @@ class IncidentNoticeHelper:
 
         context = {
             "title": title,
-            "subtitle": subtitle,
+            # Names and update values were escaped before composing trusted diagnostic links.
+            "subtitle": Markup(subtitle) if markdown else subtitle,
             "incident_name": incident_display_name or _("未命名故障"),
             "level": level,
             "begin_time": duration_info["duration_range"][0],
@@ -386,7 +408,7 @@ class IncidentNoticeHelper:
         extra_info = incident.extra_info or {}
         if hasattr(extra_info, "to_dict"):
             extra_info = extra_info.to_dict()
-        if extra_info.get("notice_source") != "bkfara":
+        if extra_info.get(NOTICE_SOURCE_KEY) != BKFARA_NOTICE_SOURCE:
             return ""
 
         scope_id = extra_info.get("scope_id")
@@ -407,7 +429,7 @@ class IncidentNoticeHelper:
             extra_info = extra_info.to_dict()
         scope_id = extra_info.get("scope_id")
         site_url = settings.BK_INCIDENT_SAAS_HOST.rstrip("/")
-        if extra_info.get("notice_source") != "bkfara" or not scope_id or not site_url:
+        if extra_info.get(NOTICE_SOURCE_KEY) != BKFARA_NOTICE_SOURCE or not scope_id or not site_url:
             return ""
 
         # 降噪配置属于空间，无需等待分析任务生成，也不能用监控业务 ID 推测空间。
@@ -459,6 +481,13 @@ class IncidentNoticeHelper:
             if not notice_way or not isinstance(channel_config, dict) or not channel_config.get("is_select"):
                 continue
             receivers = cls._resolve_config_receivers(incident, channel_config)
+            extra_info = incident_extra_info(incident) if hasattr(incident, "extra_info") else {}
+            if (
+                extra_info.get(NOTICE_SOURCE_KEY) == BKFARA_NOTICE_SOURCE
+                and extra_info.get(ASSIGNEE_SOURCE_KEY) == CMDB_HOST_ASSIGNEE_SOURCE
+                and notice_way in {NoticeWay.QY_WEIXIN, NoticeWay.MAIL, NoticeWay.SMS, NoticeWay.VOICE}
+            ):
+                receivers = sorted(set(receivers) | set(normalize_host_owners(list(incident.assignees or []))))
             if receivers:
                 targets.append(
                     {
@@ -496,6 +525,24 @@ class IncidentNoticeHelper:
             **kwargs,
         )
 
+    @staticmethod
+    def _personal_im_channel() -> str | None:
+        # CMSI 渠道编码因环境而异，拆分收件人前仅查询一次，发送后不换渠道重试。
+        try:
+            enabled = {
+                item["type"]
+                for item in api.cmsi.get_msg_type()
+                if str(item.get("is_active", item.get("enabled", True))).lower() in {"true", "1"}
+            }
+        except Exception:
+            logger.warning("Cannot query CMSI channels, using the original personal IM channel", exc_info=True)
+            return NoticeWay.QY_WEIXIN
+        for channel in (NoticeWay.RTX, NoticeWay.QY_WEIXIN):
+            if channel in enabled:
+                return channel
+        logger.warning("No active CMSI personal IM channel")
+        return None
+
     @classmethod
     def send_incident_notice(
         cls,
@@ -522,16 +569,42 @@ class IncidentNoticeHelper:
         configured_targets = cls._get_configured_notice_targets(incident, notice_config=notice_config)
         if configured_targets:
             for target in configured_targets:
-                result = cls._send_notice_by_way(
-                    incident=incident,
-                    notice_way=target["notice_way"],
-                    receivers=target["receivers"],
-                    title=title,
-                    operation_type=operation_type,
-                    **kwargs,
-                )
+                sender_way = target["notice_way"]
+                if sender_way == NoticeWay.QY_WEIXIN:
+                    sender_way = cls._personal_im_channel()
+                    if not sender_way:
+                        continue
+
+                def send(receivers):
+                    return cls._send_notice_by_way(
+                        incident=incident,
+                        notice_way=sender_way,
+                        receivers=receivers,
+                        title=title,
+                        operation_type=operation_type,
+                        **kwargs,
+                    )
+
+                event_key = kwargs.get("notice_event_key")
+                if event_key:
+                    # One operation can share an event with another; isolate their receipts.
+                    operation_key = digest(
+                        [event_key, getattr(operation_type, "value", operation_type), kwargs.get("incident_key")]
+                    )
+                    result = {}
+                    for receiver in target["receivers"]:
+                        result.update(
+                            dispatch_once(
+                                operation_key,
+                                target["notice_way"],
+                                receiver,
+                                lambda receiver=receiver: send([receiver]),
+                            )
+                        )
+                else:
+                    result = send(target["receivers"])
                 if result:
-                    all_results[target["notice_way"]] = result
+                    all_results.setdefault(target["notice_way"], {}).update(result)
             return all_results
 
         # 1. 发送企业微信群机器人通知
@@ -544,22 +617,36 @@ class IncidentNoticeHelper:
 
         # 2. 发送个人通知（企业微信、邮件、短信等）
         if user_ids:
-            # 默认通知方式为企业微信
-            notice_ways = [NoticeWay.QY_WEIXIN]
-
-            for notice_way in notice_ways:
+            sender_way = cls._personal_im_channel()
+            if sender_way:
                 personal_result = cls._send_personal_notice(
                     incident=incident,
                     user_ids=user_ids,
-                    notice_way=notice_way,
+                    notice_way=sender_way,
                     title=title,
                     operation_type=operation_type,
                     **kwargs,
                 )
                 if personal_result:
-                    all_results[notice_way] = personal_result
+                    all_results[NoticeWay.QY_WEIXIN] = personal_result
 
         return all_results
+
+    @staticmethod
+    def escape_markdown_text(value):
+        if isinstance(value, Markup):
+            return value
+        # The renderer recognizes Markup, so escaped text is not escaped a second time.
+        # Markdown channels do not decode HTML entities; mail templates escape HTML separately.
+        value = str(value or "")
+        return Markup(re.sub(r"([\\`*_{}\[\]()#+|>~])", r"\\\1", value))
+
+    @classmethod
+    def prepare_notice_context(cls, context, notice_way):
+        context["notice_way"] = notice_way
+        if notice_way in getattr(settings, "MD_SUPPORTED_NOTICE_WAYS", [NoticeWay.WX_BOT]):
+            for key in ("incident_reason", "assignees", "incident_name"):
+                context[key] = cls.escape_markdown_text(context.get(key))
 
     @classmethod
     def _send_wxwork_bot_notice(
@@ -589,7 +676,10 @@ class IncidentNoticeHelper:
 
         try:
             # 构建通知上下文
-            context = cls.get_incident_context(incident, title, operation_type, **kwargs)
+            context = cls.get_incident_context(
+                incident, title, operation_type, **{**kwargs, "notice_way": NoticeWay.WX_BOT}
+            )
+            cls.prepare_notice_context(context, NoticeWay.WX_BOT)
 
             # 创建发送器
             sender = IncidentSender(
@@ -645,8 +735,10 @@ class IncidentNoticeHelper:
             return {}
 
         try:
-            # 构建通知上下文
-            context = cls.get_incident_context(incident, title, operation_type, **kwargs)
+            # 兼容按逻辑渠道配置 Markdown 的环境，避免遗漏转义。
+            logical_way = NoticeWay.ALIASES.get(notice_way, notice_way)
+            render_way = logical_way if logical_way in getattr(settings, "MD_SUPPORTED_NOTICE_WAYS", []) else notice_way
+            context = cls.get_incident_context(incident, title, operation_type, **{**kwargs, "notice_way": render_way})
 
             # 根据通知方式选择模板
             if notice_way == NoticeWay.MAIL:
@@ -662,6 +754,7 @@ class IncidentNoticeHelper:
                 title_template = "notice/incident/markdown_title.jinja"
                 content_template = "notice/incident/markdown_content.jinja"
 
+            cls.prepare_notice_context(context, render_way)
             # 创建发送器
             sender = IncidentSender(
                 context=context,
@@ -675,7 +768,23 @@ class IncidentNoticeHelper:
                 notice_receivers=user_ids,
             )
 
-            logger.info(f"Sent {notice_way} notice for incident {incident.incident_id} to {len(user_ids)} user(s)")
+            receipts = result if isinstance(result, dict) else {}
+            # 批量语音共用一个回执，其他渠道按接收人返回。
+            if notice_way == NoticeWay.VOICE:
+                batch = receipts.get(",".join(user_ids))
+                confirmed = len(user_ids) if isinstance(batch, dict) and batch.get("result") is True else 0
+            else:
+                confirmed = sum(
+                    isinstance(receipts.get(user), dict) and receipts[user].get("result") is True for user in user_ids
+                )
+            log = logger.info if confirmed == len(user_ids) else logger.warning
+            log(
+                "Incident notice channel=%s incident_id=%s confirmed=%s total=%s",
+                notice_way,
+                incident.incident_id,
+                confirmed,
+                len(user_ids),
+            )
 
             return result
 

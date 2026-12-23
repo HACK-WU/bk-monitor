@@ -286,8 +286,6 @@ export default {
   参照时间: 'Reference time',
   告警系统事件: 'Alarm System Event',
   故障系统事件: 'Fault System Event',
-  '关闭 AI 小鲸会话': 'Close the AI ​​Assistant session',
-  '打开 AI 小鲸会话': 'Open the AI ​​Assistant session',
   '蓝鲸监控的告警包含哪几个级别？': 'What are the alert levels included in Blue Whale monitoring?',
   '如何在仪表盘中进行指标计算？': 'How to perform metric calculations in the dashboard?',
   '主机监控场景包含哪些指标？': 'What metrics are included in the host monitoring scenario?',
@@ -324,6 +322,8 @@ export default {
   即将上线: 'Coming soon',
   '该维度暂无数据，无法进行统计分析': 'This dimension has no data and cannot be statistically analyzed',
   '该字段类型，暂时不支持统计分析': 'This field type does not currently support statistical analysis',
+  '当前类型使用预设筛选字段，切换到「全部」后可自定义筛选字段':
+    'This type uses preset filter fields. Switch to “All” to customize them.',
   '新版事件检索尚未完全覆盖旧版功能，如需可切换到旧版查看':
     'New version event search has not fully covered the old version features yet. If needed, you can switch to the old version to view them',
   布尔: 'Boolean',
@@ -342,4 +342,5 @@ export default {
   更多日志: 'More logs',
   大小写敏感: 'Case sensitive',
   '负责人拥有该应用的所有权限。': 'The owner has all permissions for this application.',
+  将本次执行的配置回填到新建采集: 'Fill in the configuration of this execution to the new collection',
 };

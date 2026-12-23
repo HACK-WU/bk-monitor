@@ -23,16 +23,14 @@
  * CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+import { type PropType, computed, defineComponent, shallowRef } from 'vue';
 
-import { type PropType, computed, defineComponent, nextTick, shallowRef, watch } from 'vue';
-
-import { type TableProps, PrimaryTable } from '@blueking/tdesign-ui';
 import { Alert, Button, Dialog, Message } from 'bkui-vue';
 import { useI18n } from 'vue-i18n';
 
 import { useCollectionExecution } from '../../composables/use-collection-execution';
-import { useCollectionResults } from '../../composables/use-collection-results';
-import { collectionTypeLabels, formatCollectionTime } from '../../utils/collection';
+import { collectionResultOperationField, useCollectionResults } from '../../composables/use-collection-results';
+import { formatCollectionTime } from '../../utils/collection';
 import {
   createHistoryFilters,
   formatExecutionDuration,
@@ -43,29 +41,28 @@ import {
 import {
   canViewHostResult,
   resultExecutionKey,
-  resultRowKey,
   resultSelection,
   resultUnavailableReason,
 } from '../../utils/collection-results';
 import { createViewState } from '../../utils/query';
 import emptyIllustration from './assets/collection-results-empty.svg';
-import CollectionExecutionAction from './collection-execution-action';
-import CollectionExecutionDetail from './collection-execution-detail';
 import CollectionExecutionStatus from './collection-execution-status';
-import CollectionFilters from './collection-filters';
+import CollectionListPanel from './collection-list-panel';
 import CollectionResultDetail from './collection-result-detail';
 import EmptyStatus from '@/components/empty-status/empty-status';
-import { TraceCellSkeleton } from '@/pages/trace-explore/components/trace-explore-skeleton';
 
 import type { SelectionRange } from '../../types';
 import type { CollectionQueryState } from '../../types/collection';
-import type { CollectionExecutionColumn, CollectionResultSelection } from '../../types/collection-history';
+import type {
+  CollectionColumnFilterOptions,
+  CollectionExecutionColumn,
+  CollectionResultSelection,
+} from '../../types/collection-history';
 import type { CollectionHostResult, CollectionResultsState } from '../../types/collection-results';
+import type { TableProps } from '@blueking/tdesign-ui';
 
 import './collection-history.scss';
 import './collection-results.scss';
-
-const skeletonRows = Array.from({ length: 10 }, (_, index) => ({ resultKey: `loading-${index}` }));
 
 export default defineComponent({
   name: 'CollectionResults',
@@ -80,6 +77,11 @@ export default defineComponent({
     resolveRange: { type: Function as PropType<() => SelectionRange>, default: undefined },
     timezone: { type: String, required: true },
     readonly: Boolean,
+    // 表格列筛选候选项由采集配置 meta 下发
+    filterOptions: {
+      type: Object as PropType<CollectionColumnFilterOptions>,
+      default: (): CollectionColumnFilterOptions => ({}),
+    },
   },
   emits: {
     change: (_value: Partial<CollectionQueryState>) => true,
@@ -91,10 +93,10 @@ export default defineComponent({
   },
   setup(props, { emit }) {
     const { t } = useI18n();
-    const scrollContainer = shallowRef<HTMLElement>();
     const h = useCollectionResults({
       bizId: computed(() => props.bizId),
       state: computed(() => props.state),
+      selection: computed(() => props.selection),
       range: computed(() => props.range),
       revision: computed(() => props.revision),
       readonly: computed(() => props.readonly),
@@ -111,68 +113,13 @@ export default defineComponent({
         emit('created');
       },
     });
-    const tableRows = computed(() => h.records.value.map(row => ({ ...row, resultKey: resultRowKey(row) })));
-    const selectedRow = computed(() =>
-      h.records.value.find(
-        row =>
-          props.selection?.scope === 'host' &&
-          row.bk_host_id === props.selection.bk_host_id &&
-          row.scheduled_at === props.selection.scheduled_at &&
-          row.task.schedule_type === props.selection.schedule_type &&
-          row.task.task_id === props.selection.task_id
-      )
-    );
-    const filtered = computed(() => {
-      const value = props.state.filters;
-      return !!(
-        value.ips.length ||
-        value.task_name ||
-        value.process_names.length ||
-        value.process_pids.length ||
-        value.status.length
-      );
-    });
-    // 执行范围的条件在筛选器中回填展示：列表仍按执行详情查询，条件只在展示层叠加，
-    // 用户改动任一条件即由 patch 退出执行范围并按新条件查询
-    const displayFilters = computed(() => {
-      const execution = props.state.execution;
-      if (!execution) return props.state.filters;
-      const detail = h.executionDetail.value;
-      const ip =
-        props.selection?.scope === 'host'
-          ? detail?.hosts.find(host => host.bk_host_id === props.selection.bk_host_id)?.ip
-          : '';
-      return {
-        ...props.state.filters,
-        task_id: execution.task_id ?? null,
-        task_name: execution.task_id ? '' : detail?.task_name || '',
-        ips: ip ? [ip] : props.state.filters.ips,
-      };
-    });
-    // 按任务 ID 筛选时用于任务下拉回显的任务名：执行详情返回后记住，退出执行范围仍按 ID 筛选就继续回显，清除任务 ID 后丢弃
-    const historyTaskName = shallowRef('');
-    watch(
-      () => [displayFilters.value.task_id, h.executionDetail.value?.task_name || ''] as const,
-      ([taskId, name], previous) => {
-        if (!taskId) {
-          historyTaskName.value = '';
-          return;
-        }
-        // 详情请求会先清空 executionDetail；任务 ID 已变时不能继续显示上一个任务名
-        if (previous && previous[0] !== taskId && !name) {
-          historyTaskName.value = '';
-          return;
-        }
-        if (name) historyTaskName.value = name;
-      }
-    );
     function patch(value: Partial<CollectionResultsState>) {
       // 筛选实际变化即退出执行范围；否则刷新仍会请求本次执行详情，列表不会按新条件变化。
       // 执行范围的条件由 displayFilters 回填，比较基准必须是展示条件，否则清空筛选会被判定为无变化
       const exitScope =
         !!props.state.execution &&
         !!value.filters &&
-        JSON.stringify(value.filters) !== JSON.stringify(displayFilters.value);
+        JSON.stringify(value.filters) !== JSON.stringify(h.displayFilters.value);
       emit('change', {
         ...(exitScope ? { result: null } : {}),
         results: { ...props.state, ...value, ...(exitScope ? { execution: null } : {}) },
@@ -188,61 +135,15 @@ export default defineComponent({
     function openExecution(row: CollectionHostResult) {
       c.open({ ...resultExecutionKey(row), task_name: row.task.name, execution_status: 'unknown' });
     }
-    function loadVisiblePage() {
-      const element = scrollContainer.value;
-      if (element && !h.error.value && element.scrollHeight - element.scrollTop - element.clientHeight < 80)
-        h.loadMore();
-    }
     function reset() {
       patch({ filters: createHistoryFilters() });
     }
-    function reload() {
-      if (h.records.value.length) h.loadMore();
-      else h.refresh();
-    }
-    watch([h.loading, h.hasMore], () => {
-      nextTick(() => loadVisiblePage());
-    });
-    // 执行详情内重新采集的提交状态也纳入 busy，避免提交期间触发自动刷新；
-    // 详情关闭后不再计入，防止卸载时漏发复位导致 busy 卡住
-    const executionBusy = shallowRef(false);
-    watch(
-      [h.loading, h.busy, c.loading, c.busy, c.selected, executionBusy],
-      () =>
-        emit(
-          'busy',
-          h.loading.value ||
-            h.busy.value ||
-            c.loading.value ||
-            c.busy.value ||
-            (!!c.selected.value && executionBusy.value)
-        ),
-      { immediate: true }
-    );
-    return {
-      t,
-      h,
-      c,
-      tableRows,
-      selectedRow,
-      filtered,
-      displayFilters,
-      historyTaskName,
-      scrollContainer,
-      executionBusy,
-      patch,
-      open,
-      openExecution,
-      loadVisiblePage,
-      reset,
-      reload,
-    };
+    // 失败信息弹窗的数据来源：当前行主机结果
+    const diagnosis = shallowRef<CollectionHostResult | null>(null);
+    return { t, h, c, diagnosis, patch, open, openExecution, reset };
   },
   render() {
     const { h, c } = this;
-    const showSkeleton = h.loading.value && !h.records.value.length;
-    // 结果为空时由 empty 插槽接管；否则 tdesign 会注入筛选结果行，导致空态不渲染
-    const emptyResult = !showSkeleton && !h.records.value.length;
     const resultLink = (row: CollectionHostResult, text: string) => (
       <span v-tippy={this.t(canViewHostResult(row) ? '查看当前主机的采集结果' : resultUnavailableReason(row))}>
         <Button
@@ -258,13 +159,66 @@ export default defineComponent({
     const renderProcesses = (row: CollectionHostResult) => (
       <span
         class='collection-result-processes'
-        title={row.processes.map(item => `${item.process_name} (${item.pid})`).join('，')}
+        v-overflow-tips={{
+          content: (
+            <ul class='process-list'>
+              {row.processes.map(item => (
+                <li
+                  key={item.pid}
+                  class='process-popover-item'
+                >
+                  <div class='dot' />
+                  <span>{`${item.process_name} (${item.pid})`}</span>
+                </li>
+              ))}
+            </ul>
+          ),
+          placement: 'top',
+          interactive: true,
+          theme: 'collection-result-process-popover',
+        }}
       >
         {row.processes.map(item => `${item.process_name} (${item.pid})`).join('，') || '--'}
       </span>
     );
+    // 状态列 hover 提示：已取消取后端下发的 message，其余只按 error_type 命中枚举取文案
+    const failureMessage = (row: CollectionHostResult): string => {
+      if (row.status === 'cancelled') return row.message || '';
+      const message = hostErrorTypeMessage(row.error_type);
+      return message ? this.t(message) : row.status === 'failed' ? this.t('采集失败') : '';
+    };
+    const renderFailureStatus = (row: CollectionHostResult) => {
+      const message = failureMessage(row);
+      return (
+        <CollectionExecutionStatus
+          v-slots={{
+            message: () => (
+              <>
+                <span>{message}</span>
+                {!!row.message && [
+                  '，',
+                  <Button
+                    key='view-detail'
+                    theme='primary'
+                    text
+                    onClick={() => {
+                      this.diagnosis = row;
+                    }}
+                  >
+                    {this.t('查看详情')}
+                  </Button>,
+                ]}
+              </>
+            ),
+          }}
+          message={message}
+          status={row.status}
+          result
+        />
+      );
+    };
     // 执行范围下优先使用后端下发的列定义，缺省时沿用固定列
-    const hostColumns = this.state.execution ? h.hostColumns.value : null;
+    const hostColumns = h.hostColumns.value;
     // 结果列表使用结果侧状态文案，含解析中，与采集任务历史的文案区分
     const statusFilter = {
       type: 'multiple' as const,
@@ -274,29 +228,24 @@ export default defineComponent({
         .filter(key => key !== 'parsing')
         .map(value => ({ value, label: this.t(resultStatusLabels[value]) })),
     };
-    // 状态列 hover 提示：只按 error_type 命中枚举取文案
-    const failureMessage = (errorType?: string): string => {
-      const message = hostErrorTypeMessage(errorType);
-      return message ? this.t(message) : '';
-    };
+    // 采集类型列筛选项来自采集配置 meta，直接使用后端下发值
+    const valueFilter = (values: string[]) => ({
+      type: 'multiple' as const,
+      resetValue: [],
+      showConfirmAndReset: true,
+      list: values.map(value => ({ value, label: value })),
+    });
     const renderHostCell = (column: CollectionExecutionColumn, row: CollectionHostResult) => {
       const value = (row as unknown as Record<string, unknown>)[column.field];
       // ip 列保留点击查看主机结果的交互，其余按后端下发的列类型渲染
       if (column.field === 'ip') return resultLink(row, String(value ?? '--'));
       if (column.type === 'process_list') return renderProcesses(row);
-      if (column.type === 'status')
-        return (
-          <CollectionExecutionStatus
-            message={failureMessage(row.error_type)}
-            status={row.status}
-            result
-          />
-        );
+      if (column.type === 'status') return renderFailureStatus(row);
       if (column.type === 'datetime') return value ? formatCollectionTime(value as number, this.timezone) : '--';
       if (column.type === 'duration') return formatExecutionDuration(typeof value === 'number' ? value : null);
       return value ? String(value) : '--';
     };
-    const columns: TableProps['columns'] = hostColumns?.length
+    const baseColumns: TableProps['columns'] = hostColumns?.length
       ? [
           ...hostColumns.map<NonNullable<TableProps['columns']>[number]>(column => ({
             colKey: column.field,
@@ -305,9 +254,18 @@ export default defineComponent({
             cell: (_, { row }) => renderHostCell(column, row as CollectionHostResult),
             // 后端下发的状态列同样提供列筛选，与固定列保持一致
             ...(column.type === 'status' ? { sorter: true, filter: statusFilter } : {}),
+            ...(column.field === 'collection_type'
+              ? { filter: valueFilter(this.filterOptions.collection_type || []) }
+              : {}),
             ...(column.type === 'text' ? { ellipsis: true } : {}),
           })),
-          { colKey: 'row-operation', title: this.t('操作'), width: 176, fixed: 'right', cell: 'operations' },
+          {
+            colKey: collectionResultOperationField,
+            title: this.t('操作'),
+            width: 176,
+            fixed: 'right',
+            cell: 'operations',
+          },
         ]
       : [
           { colKey: 'ip', title: this.t('目标 IP'), minWidth: 160, cell: 'ip' },
@@ -316,7 +274,8 @@ export default defineComponent({
             colKey: 'collection_type',
             title: this.t('采集类型'),
             minWidth: 150,
-            cell: (_, { row }) => collectionTypeLabels[row.collection_type] || '--',
+            filter: valueFilter(this.filterOptions.collection_type || []),
+            cell: (_, { row }) => row.collection_type || '--',
           },
           {
             colKey: 'started_at',
@@ -324,267 +283,245 @@ export default defineComponent({
             width: 190,
             cell: (_, { row }) => formatCollectionTime(row.started_at, this.timezone),
           },
-          { colKey: 'task', title: this.t('采集任务名'), minWidth: 220, ellipsis: true, cell: 'task' },
+          { colKey: 'task', title: this.t('采集任务名'), minWidth: 220, cell: 'task' },
           {
             colKey: 'status',
             title: this.t('状态'),
             width: 130,
             filter: statusFilter,
-            cell: (_, { row }) => (
-              <CollectionExecutionStatus
-                message={failureMessage(row.error_type)}
-                status={row.status}
-                result
-              />
-            ),
+            cell: (_, { row }) => renderFailureStatus(row),
           },
-          { colKey: 'row-operation', title: this.t('操作'), width: 176, fixed: 'right', cell: 'operations' },
+          {
+            colKey: collectionResultOperationField,
+            title: this.t('操作'),
+            width: 176,
+            fixed: 'right',
+            cell: 'operations',
+          },
         ];
+    // 列宽优先取本地缓存值
+    const columnWidths = h.fieldsWidthConfig.value;
+    const columns: TableProps['columns'] = baseColumns.map<NonNullable<TableProps['columns']>[number]>(column => {
+      const width = column.colKey === undefined ? undefined : columnWidths[String(column.colKey)];
+      return width ? { ...column, width } : column;
+    });
     return (
-      <section class='collection-tab-panel collection-history-panel collection-results-panel'>
-        <CollectionFilters
-          bizId={this.bizId}
-          filters={this.displayFilters}
-          range={this.range}
-          taskName={this.historyTaskName}
-          autoQuery
-          onChange={filters => this.patch({ filters })}
-          onRefresh={h.refresh}
-        />
-        {this.rangeError && (
-          <Alert
-            theme='danger'
-            title={this.rangeError}
-          />
-        )}
-        <div
-          ref='scrollContainer'
-          class='collection-history-scroll'
-          aria-busy={h.loading.value}
-          onScroll={this.loadVisiblePage}
-        >
-          <PrimaryTable
-            columns={columns.map(column =>
-              showSkeleton
-                ? {
-                    ...column,
-                    cell: (render, { rowIndex }) =>
-                      render(TraceCellSkeleton, { field: column.colKey, index: rowIndex }),
-                  }
-                : column
-            )}
-            bkUiSettings={{ disabled: columns.some(column => column.colKey === 'ip') ? ['ip'] : [], rowSize: 'mini' }}
-            data={showSkeleton ? skeletonRows : this.tableRows}
-            filterRow={emptyResult ? () => null : undefined}
-            filterValue={{ status: this.state.filters.status }}
-            hover={!showSkeleton}
-            resizable={true}
-            rowKey='resultKey'
-            size='small'
-            onFilterChange={value =>
-              this.patch({ filters: { ...this.displayFilters, status: (value.status || []) as string[] } })
-            }
-          >
-            {{
-              empty: () => {
-                if (this.rangeError) return null;
-                const error = h.error.value;
-                // 请求失败与筛选无结果统一在空态中展示
-                const type = error ? '500' : this.filtered ? 'search-empty' : 'empty';
-                const custom = type === 'empty';
-                return (
-                  <EmptyStatus
-                    class='collection-results-empty'
-                    textMap={{ empty: '', 500: error || this.t('数据获取异常') }}
-                    type={type}
-                    onOperation={error ? this.reload : this.reset}
-                  >
-                    {{
-                      type: custom
-                        ? () => (
-                            <img
-                              class='empty-image'
-                              alt=''
-                              src={emptyIllustration}
-                            />
-                          )
-                        : undefined,
-                      default: custom
-                        ? () => (
-                            <>
-                              <h3>{this.t('暂无采集结果')}</h3>
-                              <p>{this.t('请前往任务管理新建采集任务')}</p>
-                              <Button
-                                v-tippy={this.t(this.readonly ? '暂无采集操作权限' : '新建 Profiling 采集任务')}
-                                disabled={this.readonly}
-                                theme='primary'
-                                outline
-                                onClick={() => this.$emit('create')}
-                              >
-                                {this.t('去新建任务')}
-                              </Button>
-                            </>
-                          )
-                        : undefined,
-                    }}
-                  </EmptyStatus>
-                );
-              },
-              ip: ({ row }: { row: CollectionHostResult }) => resultLink(row, row.ip),
-              processes: ({ row }: { row: CollectionHostResult }) => renderProcesses(row),
-              task: ({ row }: { row: CollectionHostResult }) => (
-                <Button
-                  v-tippy={this.t('查看本次任务执行详情')}
-                  theme='primary'
-                  text
-                  onClick={() => this.openExecution(row)}
-                >
-                  {row.task.name}
-                </Button>
-              ),
-              operations: ({ row }: { row: CollectionHostResult }) => (
-                <div class='collection-row-actions'>
-                  {resultLink(row, this.t('查看详情'))}
-                  <span
-                    v-tippy={this.t(
-                      this.readonly
-                        ? '暂无采集操作权限'
-                        : h.busy.value
-                          ? '正在提交采集任务'
-                          : row.status === 'running'
-                            ? '采集中，暂不能重新采集'
-                            : '使用历史配置重新采集当前主机'
-                    )}
-                  >
-                    <Button
-                      disabled={this.readonly || h.busy.value || row.status === 'running'}
-                      theme='primary'
-                      text
-                      onClick={() => h.requestRerun(row)}
-                    >
-                      {this.t('重新采集')}
-                    </Button>
-                  </span>
-                </div>
-              ),
-            }}
-          </PrimaryTable>
-          {/* 已有数据时追加加载失败，表格保留数据，仅保留重试入口 */}
-          {!!h.error.value && !!h.records.value.length && (
-            <div class='collection-history-error'>
-              <Button
-                v-tippy={this.t('重新加载采集结果')}
-                onClick={this.reload}
+      <CollectionListPanel
+        filterValue={{
+          collection_type: this.state.filters.collection_type,
+          status: this.state.filters.status,
+        }}
+        actionBusy={h.busy.value}
+        bizId={this.bizId}
+        checkedColumns={h.displayColumns.value}
+        columns={columns}
+        data={h.tableRows.value}
+        error={h.error.value}
+        execution={c}
+        filtered={h.filtered.value}
+        filters={h.displayFilters.value}
+        filterSummary={h.filterSummary.value}
+        hasMore={h.hasMore.value}
+        loading={h.loading.value}
+        loadMore={h.loadMore}
+        loadMoreTip='加载下一批采集结果'
+        lockedColumns={h.lockedColumns.value}
+        panelClass='collection-results-panel'
+        range={this.range}
+        rangeError={this.rangeError}
+        readonly={this.readonly}
+        reload={h.reload}
+        reloadTip='重新加载采集结果'
+        reset={this.reset}
+        resultNewPage={false}
+        rowCount={h.rows.value.length}
+        rowKey='resultKey'
+        scrollContainer={h.scrollContainer}
+        scrollLoad={h.loadVisiblePage}
+        showFilterSummary={h.showFilterSummary.value}
+        taskName={h.historyTaskName.value}
+        timezone={this.timezone}
+        total={h.total.value}
+        onBusy={value => this.$emit('busy', value)}
+        onChange={filters => this.patch({ filters })}
+        onColumnsChange={h.changeColumns}
+        onCreated={() => this.$emit('created')}
+        onFilterChange={value =>
+          this.patch({
+            filters: {
+              ...h.displayFilters.value,
+              collection_type: (value.collection_type as string[]) || [],
+              status: (value.status as string[]) || [],
+            },
+          })
+        }
+        onRefresh={h.refresh}
+        onResizeChange={h.changeColumnWidths}
+        onResult={(value, newPage) => this.$emit('result', value, newPage)}
+        onShare={value => this.$emit('share', value)}
+      >
+        {{
+          empty: () => {
+            if (this.rangeError) return null;
+            const error = h.error.value;
+            // 请求失败与筛选无结果统一在空态中展示
+            const type = error ? '500' : h.filtered.value ? 'search-empty' : 'empty';
+            const custom = type === 'empty';
+            return (
+              <EmptyStatus
+                class='collection-results-empty'
+                textMap={{ empty: '', 500: error || this.t('数据获取异常') }}
+                type={type}
+                onOperation={error ? h.reload : this.reset}
               >
-                {this.t('重试')}
-              </Button>
-            </div>
-          )}
-          {!!h.records.value.length && (
-            <div class='collection-history-more'>
-              {h.hasMore.value ? (
+                {{
+                  type: custom
+                    ? () => (
+                        <img
+                          class='empty-image'
+                          alt=''
+                          src={emptyIllustration}
+                        />
+                      )
+                    : undefined,
+                  default: custom
+                    ? () => (
+                        <>
+                          <h3>{this.t('暂无采集结果')}</h3>
+                          <p>{this.t('请前往任务管理新建采集任务')}</p>
+                          <Button
+                            v-tippy={this.t(this.readonly ? '暂无采集操作权限' : '新建 Profiling 采集任务')}
+                            disabled={this.readonly}
+                            theme='primary'
+                            outline
+                            onClick={() => this.$emit('create')}
+                          >
+                            {this.t('去新建任务')}
+                          </Button>
+                        </>
+                      )
+                    : undefined,
+                }}
+              </EmptyStatus>
+            );
+          },
+          ip: ({ row }: { row: CollectionHostResult }) => resultLink(row, row.ip),
+          processes: ({ row }: { row: CollectionHostResult }) => renderProcesses(row),
+          task: ({ row }: { row: CollectionHostResult }) => (
+            <span
+              class='task-name-button'
+              v-tippy={this.t('查看本次任务执行详情')}
+              onClick={() => this.openExecution(row)}
+            >
+              {row.task.name}
+            </span>
+          ),
+          operations: ({ row }: { row: CollectionHostResult }) => (
+            <div class='collection-row-actions'>
+              {resultLink(row, this.t('查看详情'))}
+              <span
+                v-tippy={this.t(
+                  this.readonly
+                    ? '暂无采集操作权限'
+                    : h.busy.value
+                      ? '正在提交采集任务'
+                      : row.status === 'running'
+                        ? '采集中，暂不能重新采集'
+                        : '使用历史配置重新采集当前主机'
+                )}
+              >
                 <Button
-                  v-tippy={this.t('加载下一批采集结果')}
-                  loading={h.loading.value}
+                  disabled={this.readonly || h.busy.value || row.status === 'running'}
                   theme='primary'
                   text
-                  onClick={h.loadMore}
+                  onClick={() => h.requestRerun(row)}
                 >
-                  {this.t('加载更多')}
+                  {this.t('重新采集')}
                 </Button>
-              ) : (
-                this.t('已加载全部记录')
-              )}
+              </span>
             </div>
-          )}
-        </div>
-        {this.selection?.scope === 'host' && (
-          <CollectionResultDetail
-            key={JSON.stringify(this.selection)}
-            bizId={this.bizId}
-            busy={h.busy.value}
-            readonly={this.readonly}
-            selection={this.selection}
-            source={this.selectedRow}
-            state={this.state}
-            timezone={this.timezone}
-            onChange={this.patch}
-            onClose={() => this.$emit('change', { result: null })}
-            onExecution={this.openExecution}
-            onRerun={h.requestRerun}
-            onShare={() => this.$emit('share')}
-          />
-        )}
-        {c.selected.value && (
-          <CollectionExecutionDetail
-            bizId={this.bizId}
-            controller={c}
-            readonly={this.readonly}
-            timezone={this.timezone}
-            onBusy={value => {
-              this.executionBusy = value;
-            }}
-            onCreated={() => this.$emit('created')}
-            onResult={value => {
-              // 仅表头「查看全部结果」走此分支，行为保持为切到执行范围的结果列表
-              c.close();
-              this.$emit('result', value, false);
-            }}
-            onShare={value => this.$emit('share', value)}
-          />
-        )}
-        <CollectionExecutionAction
-          controller={c}
-          readonly={this.readonly}
-        />
-        <Dialog
-          beforeClose={() => !h.busy.value}
-          isShow={!!h.pending.value}
-          quickClose={false}
-          title={this.t('确认重新采集？')}
-          transfer={false}
-          onClosed={() => {
-            if (!h.busy.value) h.pending.value = null;
-          }}
-        >
-          {{
-            default: () => (
-              <>
-                <p>{h.pending.value?.ip}</p>
-                <p>{this.t('仅使用本次执行的历史配置重新采集当前主机，原有执行计划保持不变。')}</p>
-                {h.actionError.value && (
-                  <Alert
-                    theme='danger'
-                    title={h.actionError.value}
-                  />
-                )}
-              </>
-            ),
-            footer: () => (
-              <div class='collection-dialog-footer'>
-                <Button
-                  v-tippy={this.t('确认重新采集当前主机')}
-                  disabled={this.readonly}
-                  loading={h.busy.value}
-                  theme='primary'
-                  onClick={h.confirmRerun}
-                >
-                  {this.t('确定')}
-                </Button>
-                <Button
-                  v-tippy={this.t('取消本次操作')}
-                  disabled={h.busy.value}
-                  onClick={() => {
-                    h.pending.value = null;
-                  }}
-                >
-                  {this.t('取消')}
-                </Button>
-              </div>
-            ),
-          }}
-        </Dialog>
-      </section>
+          ),
+          extra: () => (
+            <>
+              <CollectionResultDetail
+                bizId={this.bizId}
+                busy={h.busy.value}
+                readonly={this.readonly}
+                selection={this.selection}
+                show={this.selection?.scope === 'host'}
+                source={h.selectedRow.value}
+                state={this.state}
+                timezone={this.timezone}
+                onChange={this.patch}
+                onClose={() => this.$emit('change', { result: null })}
+                onExecution={this.openExecution}
+                onRerun={h.requestRerun}
+                onShare={() => this.$emit('share')}
+              />
+              <Dialog
+                beforeClose={() => !h.busy.value}
+                isShow={!!h.pending.value}
+                quickClose={false}
+                title={this.t('确认重新采集？')}
+                transfer={false}
+                onClosed={() => {
+                  if (!h.busy.value) h.pending.value = null;
+                }}
+              >
+                {{
+                  default: () => (
+                    <>
+                      <p>{h.pending.value?.ip}</p>
+                      <p>{this.t('仅使用本次执行的历史配置重新采集当前主机，原有执行计划保持不变。')}</p>
+                      {h.actionError.value && (
+                        <Alert
+                          theme='danger'
+                          title={h.actionError.value}
+                        />
+                      )}
+                    </>
+                  ),
+                  footer: () => (
+                    <div class='collection-dialog-footer'>
+                      <Button
+                        v-tippy={this.t('确认重新采集当前主机')}
+                        disabled={this.readonly}
+                        loading={h.busy.value}
+                        theme='primary'
+                        onClick={h.confirmRerun}
+                      >
+                        {this.t('确定')}
+                      </Button>
+                      <Button
+                        v-tippy={this.t('取消本次操作')}
+                        disabled={h.busy.value}
+                        onClick={() => {
+                          h.pending.value = null;
+                        }}
+                      >
+                        {this.t('取消')}
+                      </Button>
+                    </div>
+                  ),
+                }}
+              </Dialog>
+              <Dialog
+                width={640}
+                class='collection-error-message-dialog'
+                isShow={!!this.diagnosis}
+                title={this.t('失败信息')}
+                transfer={false}
+                onClosed={() => {
+                  this.diagnosis = null;
+                }}
+              >
+                <p>{this.diagnosis?.ip}</p>
+                <pre class='collection-execution-message'>{this.diagnosis?.message || '--'}</pre>
+              </Dialog>
+            </>
+          ),
+        }}
+      </CollectionListPanel>
     );
   },
 });

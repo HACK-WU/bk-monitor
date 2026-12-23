@@ -987,6 +987,10 @@ class CollectorEtlParamsSerializer(serializers.Serializer):
     )
 
 
+class CollectorNamespaceSerializer(serializers.Serializer):
+    name = serializers.CharField(label=_("命名空间英文名"), max_length=64)
+
+
 class CollectorStopSerializer(serializers.Serializer):
     is_stop_index_set = serializers.BooleanField(label=_("是否停止索引集"), required=False, default=True)
 
@@ -1001,6 +1005,7 @@ class CollectorEtlSerializer(serializers.Serializer):
 
 class CleanTemplatePreviewSerializer(serializers.Serializer):
     data = serializers.CharField(label=_("日志内容"), required=True, trim_whitespace=False)
+    collector_config_id = serializers.IntegerField(label=_("采集项 ID"), required=False, min_value=1)
 
 
 class CollectorRegexDebugSerializer(serializers.Serializer):
@@ -1094,8 +1099,11 @@ class AliasSettingSerializer(serializers.Serializer):
 
 
 class CollectorEtlStorageSerializer(CollectorETLParamsFieldSerializer, PlatformIndexFieldsSerializer):
-    table_id = serializers.CharField(label=_("结果表ID"), required=True)
-    etl_config = serializers.CharField(label=_("清洗类型"), required=True)
+    require_unbound_template = serializers.BooleanField(label=_("要求未关联清洗模板"), required=False)
+    sync_result_table = serializers.BooleanField(label=_("是否同步更新结果表"), required=False)
+    storage_only = serializers.BooleanField(label=_("是否仅更新存储配置"), required=False, default=False)
+    table_id = serializers.CharField(label=_("结果表ID"), required=False)
+    etl_config = serializers.CharField(label=_("清洗类型"), required=False)
     storage_cluster_id = serializers.IntegerField(label=_("集群ID"), required=True)
     retention = serializers.IntegerField(label=_("有效时间"), required=True)
     allocation_min_days = serializers.IntegerField(label=_("冷热数据生效时间"), required=True)
@@ -1113,6 +1121,20 @@ class CollectorEtlStorageSerializer(CollectorETLParamsFieldSerializer, PlatformI
     def validate(self, attrs):
         attrs = super().validate(attrs)
 
+        if attrs.get("need_assessment", False) and not attrs.get("assessment_config"):
+            raise ValidationError(_("评估配置不能为空"))
+
+        if attrs.get("storage_only"):
+            return attrs
+
+        missing_errors = {}
+        if not attrs.get("table_id"):
+            missing_errors["table_id"] = [_("该字段是必填项。")]
+        if not attrs.get("etl_config"):
+            missing_errors["etl_config"] = [_("该字段是必填项。")]
+        if missing_errors:
+            raise serializers.ValidationError(missing_errors)
+
         # 接口层只校验用户可见的清洗配置关系；存储类型和 ES 版本依赖运行态信息，在 RT 组装阶段校验。
         ext_json_config = attrs.get("etl_params", {}).get("ext_json_config")
         if ext_json_config is not None:
@@ -1120,9 +1142,6 @@ class CollectorEtlStorageSerializer(CollectorETLParamsFieldSerializer, PlatformI
                 raise ValidationError(_("动态解析层级仅支持 JSON 清洗"))
             if not attrs["etl_params"].get("retain_extra_json"):
                 raise ValidationError(_("配置动态解析层级前需开启保留未定义JSON字段"))
-
-        if attrs.get("need_assessment", False) and not attrs.get("assessment_config"):
-            raise ValidationError(_("评估配置不能为空"))
 
         if attrs["etl_config"] in EtlConfigEnum.get_dict_choices():
             if not attrs.get("fields"):
@@ -1544,6 +1563,14 @@ class CollectorPluginUpdateSerializer(MultiAttrCheckSerializer, serializers.Mode
         return attrs
 
 
+class CollectorPluginNamespaceListSerializer(serializers.Serializer):
+    bk_biz_id = serializers.IntegerField(label=_("业务ID"))
+
+
+class CollectorPluginNamespaceSerializer(CollectorPluginNamespaceListSerializer):
+    namespace = serializers.CharField(label=_("目标项目英文名"), max_length=64)
+
+
 class ListBCSCollectorSerializer(serializers.Serializer):
     bk_biz_id = serializers.IntegerField(label=_("业务id"), required=False)
     bcs_cluster_id = serializers.CharField(label=_("bcs集群id"))
@@ -1784,6 +1811,17 @@ class CustomCreateSerializer(CustomCollectorBaseSerializer, PlatformIndexFieldsS
 
 
 class CustomUpdateSerializer(CustomCollectorBaseSerializer, PlatformIndexFieldsSerializer):
+    require_unbound_template = serializers.BooleanField(label=_("要求未关联清洗模板"), required=False)
+    preserve_base_fields = serializers.ListField(
+        label=_("保留当前值的基础字段"),
+        child=serializers.ChoiceField(choices=("category_id", "description", "is_display")),
+        required=False,
+    )
+    preserve_storage_fields = serializers.ListField(
+        label=_("需核对原值的存储字段"),
+        child=serializers.ChoiceField(choices=("retention", "allocation_min_days", "storage_replies", "es_shards")),
+        required=False,
+    )
     sort_fields = serializers.ListField(label=_("排序字段"), required=False, allow_empty=True)
     target_fields = serializers.ListField(label=_("目标字段"), required=False, allow_empty=True)
 
@@ -2099,6 +2137,16 @@ class LogCollectorSerializer(serializers.Serializer):
     exclude_not_completed = serializers.BooleanField(label=_("排除未完成的采集项"), default=False)
     exclude_not_data = serializers.BooleanField(label=_("排除无数据的采集项"), default=False)
     include_related_spaces = serializers.BooleanField(label=_("是否包含关联空间中的采集项"), default=False)
+    visible_collectors_only = serializers.BooleanField(default=False)
+
+    def validate(self, attrs):
+        if attrs["visible_collectors_only"]:
+            keyword = attrs.get("keyword") or ""
+            if not keyword or len(keyword) > 128:
+                raise ValidationError({"keyword": _("请输入 1 至 128 个字符的搜索关键字")})
+            if attrs["pagesize"] > 100:
+                raise ValidationError({"pagesize": _("每页最多返回 100 项")})
+        return attrs
 
 
 class GetCollectorFieldEnumsSerializer(serializers.Serializer):

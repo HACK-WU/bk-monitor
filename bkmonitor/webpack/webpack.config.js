@@ -155,6 +155,16 @@ module.exports = async (baseConfig, { production, app }) => {
   const config = baseConfig;
   let activePort = devConfig.port;
 
+  if (production && process.env.BUILD_CONCURRENCY === '1') {
+    // 单 worker 让压缩器逐个处理资源。关闭 worker 会把所有压缩任务排入 webpack 主堆。
+    for (const minimizer of config.optimization.minimizer) {
+      if (minimizer.options?.parallel) minimizer.options.parallel = 1;
+    }
+    for (const rule of config.module.rules.flatMap(rule => rule.oneOf ?? [])) {
+      if (Array.isArray(rule.use)) rule.use = rule.use.filter(loader => loader?.loader !== 'thread-loader');
+    }
+  }
+
   setupDexieDedupeWebpack(config);
   if (app === 'trace') {
     setupTraceWorkerWebpack(config);
@@ -265,6 +275,9 @@ module.exports = async (baseConfig, { production, app }) => {
   } else if (app === 'trace') {
     vueAlias = {
       vue$: path.resolve(__dirname, `./src/${appDirName}/node_modules/vue/dist/vue.runtime.esm-bundler.js`),
+      // chat-x / ai-blueking 引用的 bkui-vue（含整包入口）指向 trace 的那份，避免打入第二份
+      'bkui-vue$': path.resolve(__dirname, `./src/${appDirName}/node_modules/bkui-vue/lib/index.js`),
+      'bkui-vue/dist/index.esm.js$': path.resolve(__dirname, `./src/${appDirName}/node_modules/bkui-vue/lib/index.js`),
     };
   }
   return {

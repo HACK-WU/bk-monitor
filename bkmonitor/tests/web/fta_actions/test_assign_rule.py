@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Tencent is pleased to support the open source community by making 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
 Copyright (C) 2017-2025 Tencent. All rights reserved.
@@ -8,18 +7,25 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 """
-import urllib
-from unittest import skip
 
-import mock
+import urllib
+from unittest import mock, skip
+
 from django.test import Client, TestCase
 from fta_web.assign.resources import BatchUpdateResource, MatchDebugResource
+from rest_framework.exceptions import ValidationError
 
 from api.cmdb.define import Host, Module, Set
-from bkmonitor.action.serializers.assign import *  # noqa
+from bkmonitor.action.serializers.assign import (
+    AssignGroupSlz,
+    AssignRuleSlz,
+    ConditionSerializer,
+    UpgradeConfigSerializer,
+)
 from bkmonitor.documents import AlertDocument, EventDocument
 from bkmonitor.models import AlertAssignGroup, AlertAssignRule
 from bkmonitor.utils.elasticsearch.fake_elasticsearch import FakeElasticsearchBucket
+from constants.action import ActionPluginType
 from constants.alert import EventStatus
 
 mock.patch(
@@ -187,6 +193,7 @@ class TestAssignRuleResource(TestCase):
         batch_update_info = {
             "assign_group_id": instance.id,
             "bk_biz_id": 2,
+            "priority": 0,
             "rules": [
                 {
                     "user_groups": [1],
@@ -209,6 +216,8 @@ class TestAssignRuleResource(TestCase):
         r = BatchUpdateResource()
 
         data = r.request(request_data=batch_update_info)
+        instance.refresh_from_db()
+        self.assertEqual(instance.priority, 0)
         self.assertEqual(len(data["rules"]), 1)
         batch_update_info["rules"][0]["id"] = data["rules"][0]
         batch_update_info["rules"].append(
@@ -293,6 +302,60 @@ class TestAssignRuleResource(TestCase):
         self.assertEqual(response_alert["id"], alert.id)
         self.assertEqual(response_alert["origin_severity"], alert.severity)
         self.assertEqual(response_alert["severity"], 2)
+        self.assertNotIn("id", data[0]["rules"][0])
+        self.assertIn("notice", response_alert["action_types"])
+
+        # 两条未保存、同优先级的 AI 规则各自能看到预览，不能用缺省 id 作为同一个键。
+        ai_rule = {
+            **rule,
+            "actions": [],
+            "additional_tags": [],
+            "alert_severity": 0,
+            "dispatch_config": {"ai_analysis": {"alert_chat_ids": ["a"], "incident_chat_ids": ["i"]}, "noise": False},
+        }
+        second = {"alert_chat_ids": ["b"], "incident_chat_ids": ["i"]}
+        second_rule = {**ai_rule, "user_groups": [2], "dispatch_config": {"ai_analysis": second}}
+        previews = match_r.request({**req_data, "rules": [ai_rule, second_rule]})[0]
+        self.assertEqual(previews["alerts_count"], 2)
+        for preview, config in zip(previews["rules"], [ai_rule["dispatch_config"]["ai_analysis"], second]):
+            self.assertNotIn("id", preview)
+            self.assertEqual(preview["actions"], [])
+            self.assertEqual(preview["dispatch_config"]["ai_analysis"], config)
+            self.assertEqual(len(preview["alerts"]), 1)
+            self.assertEqual(
+                preview["alerts"][0]["dispatch_result"]["ai_analysis"],
+                {"alert_chat_ids": ["a", "b"], "incident_chat_ids": ["i"]},
+            )
+        new_group = match_r.request(
+            {**req_data, "assign_group_id": None, "group_name": "Draft", "priority": 2, "rules": [ai_rule, ai_rule]}
+        )[0]
+        self.assertIsNone(new_group["group_id"])
+        self.assertEqual(new_group["alerts_count"], 2)
+        self.assertEqual(match_r.request({**req_data, "exclude_groups": [assign_group.id]}), [])
+
+        # 低优先级的处置仍生效，低优先级的同类 AI 只返回抑制原因。
+        lower = AlertAssignGroup.objects.create(name="lower", bk_biz_id=2, priority=0)
+        lower_rules = [
+            {
+                **rule,
+                "actions": [{"action_type": "itsm", "action_id": 4444}],
+                "alert_severity": 0,
+                "additional_tags": [],
+            },
+            ai_rule,
+        ]
+        BatchUpdateResource().request({**req_data, "assign_group_id": lower.id, "priority": 0, "rules": lower_rules})
+        high, low = match_r.request({**req_data, "rules": [ai_rule]})
+        self.assertEqual((high["group_id"], high["alerts_count"]), (assign_group.id, 1))
+        self.assertEqual((low["group_id"], low["alerts_count"]), (lower.id, 1))
+        for preview in low["rules"]:
+            if preview["dispatch_config"]["ai_analysis"]:
+                self.assertEqual(preview["alerts"], [])
+                self.assertEqual(
+                    preview["suppressed_alerts"][0]["suppressed_actions"], {"ai_analysis": "higher_priority_same_type"}
+                )
+            else:
+                self.assertEqual(preview["alerts"][0]["action_types"], ["itsm"])
 
         r = BatchUpdateResource()
         data = r.request(request_data=req_data)
@@ -303,6 +366,21 @@ class TestAssignRuleResource(TestCase):
         rule.update({"is_enabled": False})
         data = match_r.request(request_data=req_data)
         self.assertEqual(data[0]["rules"][0]["is_changed"], True)
+
+        # 仅默认通知的告警仍判断 AI 方向，不能用样本重放去改变通知来源。
+        alert.extra_info["strategy"] = {
+            "id": 1,
+            "scenario": "os",
+            "notice": {"options": {"assign_mode": ["only_notice"]}},
+        }
+        noise = {**ai_rule, "dispatch_config": {"noise": True, "noise_scopes": ["dispatch", "ai"]}}
+        with mock.patch("fta_web.assign.resources.AlertQueryHandler.search_raw", return_value=([alert], 1)):
+            high, low = match_r.request({**req_data, "rules": [noise]})
+        hit = high["rules"][0]["alerts"][0]
+        self.assertEqual(hit["noise_scopes"], ["ai"])
+        self.assertEqual(hit["suppressed_noise_scopes"], {"dispatch": "strategy_only_notice"})
+        self.assertEqual(hit["dispatch_result"]["noise_scopes"], ["ai"])
+        self.assertEqual(low["alerts_count"], 0)
 
     @skip("skipping")
     def test_rule_search_api(self):

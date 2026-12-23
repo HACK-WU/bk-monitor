@@ -561,6 +561,18 @@ class Alarm(BaseContextObject):
         return f"{detail_url}&autoShowAlertAction=shield" if detail_url else None
 
     @cached_property
+    def quick_followup_url(self):
+        """企微告警通知操作区「跟进处理」链接。
+
+        - 沿用 operate_allowed（外部渠道和关注人不展示）；
+        - 不受 collect_count > 1 限制（汇总通知先选具体告警再进入跟进）。
+        """
+        if not self.operate_allowed:
+            return None
+        detail_url = self.detail_url
+        return f"{detail_url}&autoShowAlertAction=followup" if detail_url else None
+
+    @cached_property
     def notice_from(self):
         return _("蓝鲸监控")
 
@@ -642,6 +654,15 @@ class Alarm(BaseContextObject):
         except Exception as err:
             logger.exception("Get alert relation info err, msg is %s", err)
         return ""
+
+    @cached_property
+    def log_related_fields(self) -> dict:
+        """供通知模板按字段读取完整的关联日志。"""
+        try:
+            record = json.loads(self.log_raw_related_info)
+        except (TypeError, ValueError):
+            return {}
+        return record if isinstance(record, dict) else {}
 
     @cached_property
     def description(self):

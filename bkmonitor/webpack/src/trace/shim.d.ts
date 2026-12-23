@@ -31,17 +31,15 @@ import 'vue/jsx.d.ts';
 
 import type { IBizItem, ISpaceItem } from './typings';
 import type { Dayjs } from 'dayjs';
+import type { querySpaceDirectory } from 'monitor-common/utils/space-directory';
 import type { Vue3WewebData } from 'monitor-pc/types/weweb/weweb';
 import type { HTMLAttributes, ReservedProps } from 'vue/dist/vue.d.ts';
 
 declare global {
   interface Window {
     __BK_WEWEB_DATA__?: Vue3WewebData;
+    __MONITOR_AI_WHALE__?: import('monitor-pc/components/ai-whale/types').AiWhaleHandle;
     __POWERED_BY_BK_WEWEB__?: boolean;
-    /*
-     * 灰度开启 Profiling 检索主动采集Tab
-     */
-    active_profiling_biz_list?: number[];
     AJAX_URL_PREFIX: string;
     apm_ebpf_enabled: boolean;
     // APM 监控相关
@@ -53,13 +51,18 @@ declare global {
     bk_docs_site_url: string;
     bk_incident_saas_host: string;
     bk_log_search_url: string;
+    // 节点管理处理页完整地址：V2/V3 路由不同，由后端按版本拼好下发
+    bk_nodeman_agent_url?: string;
     bk_nodeman_host: string;
+    bk_nodeman_plugin_url?: string;
+    bk_tenant_id?: string;
     bk_url: string;
     bkchat_manage_url: string;
     bklogsearch_host: string;
     cc_biz_id: number | string;
     csrf_cookie_name: string;
     dayjs?: Dayjs;
+    enable_ai_assistant?: boolean | 'false' | 'true';
     enable_apm_profiling: boolean;
     enable_cmdb_level?: boolean;
     enable_create_chat_group?: boolean;
@@ -70,10 +73,14 @@ declare global {
     i18n: typeof i18n.global;
     // 以下为日志全局变量配置
     mainComponent: any;
+    querySpaceDirectory?: typeof querySpaceDirectory;
     rawWindow?: Window;
     site_url: string;
     source_app: string;
+    space_access?: 'allowed' | 'denied' | 'error' | 'not_found';
     space_list: ISpaceItem[];
+    space_list_page_supported?: boolean;
+    space_list_state?: 'deferred' | 'full';
     static_url: string;
     tapd_oauth_base_url?: string;
     timezone: string;
@@ -81,6 +88,7 @@ declare global {
     uin: string;
     user_name: string;
     username: string;
+    loadSpaceDirectory?: () => Promise<ISpaceItem[]>;
     mermaidClick?: (id: string) => void;
   }
 }

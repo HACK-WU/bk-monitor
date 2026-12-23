@@ -248,7 +248,8 @@ class QueryHelper:
         # 2. Data
         for query_config in query_body.get("query_configs") or []:
             if query_config.get("metrics"):
-                if query_config["is_time_agg"]:
+                # 存储端按 window 分桶时仍需保留时间聚合，但不经过 Prom 引擎。
+                if query_config["is_time_agg"] and query_config.get("time_alignment", True):
                     return cls._query_data
                 return cls._query_reference
 
@@ -259,6 +260,8 @@ class QueryHelper:
     def _build_unify_query(cls, query_body: dict[str, Any]) -> UnifyQuery:
         data_sources: list[DataSource] = []
         for query_config in query_body["query_configs"]:
+            if "data_source_label" not in query_config or "data_type_label" not in query_config:
+                continue
             data_source_class = load_data_source(query_config["data_source_label"], query_config["data_type_label"])
             data_source = data_source_class(
                 bk_biz_id=query_body["bk_biz_id"], use_full_index_names=True, **query_config
@@ -277,16 +280,30 @@ class QueryHelper:
         return cls._get_query_func(query_body)(cls._build_unify_query(query_body), query_body)
 
     @classmethod
+    def query_scroll_log(cls, query_body: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+        unify_query: UnifyQuery = cls._build_unify_query(query_body)
+        return unify_query.query_scroll_log(
+            start_time=query_body["start_time"],
+            end_time=query_body["end_time"],
+            limit=query_body["limit"],
+            order_by=query_body["order_by"],
+            time_alignment=query_body["is_time_align"],
+            clear_cache=query_body.get("clear_cache", False),
+        )
+
+    @classmethod
     def query_log_with_total(cls, query_body: dict[str, Any]) -> tuple[list[dict[str, Any]], int | None]:
         configs = query_body["query_configs"]
         if (
             len(configs) != 1
+            or "data_source_label" not in configs[0]
             or configs[0]["metrics"]
             or configs[0]["group_by"]
             or configs[0]["dimension_fields"]
             or configs[0]["functions"]
             or query_body["functions"]
             or query_body["is_es_batch"]
+            or query_body.get("is_scroll")
             or query_body["expression"] != configs[0]["reference_name"]
         ):
             raise ValueError("exact total requires one plain raw query")
@@ -317,6 +334,8 @@ class UnifyQueryCompiler(SQLCompiler):
                 "order_by": query_config_obj.order_by,
                 "is_time_agg": self.query.is_time_agg,
             }
+            if self.query.exact_range:
+                query_config["time_alignment"] = False
             if query_config_obj.interval:
                 query_config["interval"] = query_config_obj.interval
             if query_config_obj.index_set_id:
@@ -346,8 +365,10 @@ class UnifyQueryCompiler(SQLCompiler):
             "start_time": self.query.start_time,
             "end_time": self.query.end_time,
             "search_after_key": self.query.search_after_key,
-            "is_time_align": self.query.is_time_align,
+            "is_time_align": self.query.is_time_align and not self.query.exact_range,
             "is_es_batch": self.query.is_es_batch,
+            "is_scroll": self.query.is_scroll,
+            "clear_cache": self.query.clear_cache,
         }
 
 
@@ -375,8 +396,11 @@ class UnifyQueryConfig:
         self.bk_biz_id: int | None = None
         self.instant: bool = False
         self.is_time_agg: bool = True
+        self.exact_range: bool = False
         self.is_time_align: bool = True
         self.is_es_batch: bool = False
+        self.is_scroll: bool = False
+        self.clear_cache: bool = False
         self.expression: str = ""
         self.functions: list[dict[str, Any]] = []
         self.query_configs: list[QueryConfig] = []
@@ -394,8 +418,11 @@ class UnifyQueryConfig:
         obj.bk_biz_id = self.bk_biz_id
         obj.instant = self.instant
         obj.is_time_agg = self.is_time_agg
+        obj.exact_range = self.exact_range
         obj.is_time_align = self.is_time_align
         obj.is_es_batch = self.is_es_batch
+        obj.is_scroll = self.is_scroll
+        obj.clear_cache = self.clear_cache
         obj.expression = self.expression
         obj.functions = self.functions[:]
         obj.query_configs = self.query_configs[:]
@@ -420,14 +447,19 @@ class UnifyQueryConfig:
     def set_instant(self, instant: bool):
         self.instant = instant
 
-    def set_time_agg(self, is_time_agg: bool):
+    def set_time_agg(self, is_time_agg: bool, *, exact_range: bool = False):
         self.is_time_agg = is_time_agg
+        self.exact_range = is_time_agg and exact_range
 
     def set_time_align(self, is_time_align: bool):
         self.is_time_align = is_time_align
 
     def set_is_es_batch(self, is_es_batch: bool):
         self.is_es_batch = is_es_batch
+
+    def set_is_scroll(self, is_scroll: bool, clear_cache: bool = False):
+        self.is_scroll = is_scroll
+        self.clear_cache = clear_cache if is_scroll else False
 
     def set_expression(self, expression: str | None):
         if expression:
@@ -499,7 +531,7 @@ class CompilerMixin:
         """导出 UnifyQuery 查询配置"""
         compiler = self.query.get_compiler(using=self.using)
         __, params = compiler.as_sql()
-        return {
+        config: dict[str, Any] = {
             "bk_biz_id": params["bk_biz_id"],
             "query_configs": params["query_configs"],
             "expression": params["expression"],
@@ -507,9 +539,16 @@ class CompilerMixin:
             "end_time": params["end_time"],
             "time_alignment": params.get("time_alignment", True),
         }
+        if self.query.exact_range:
+            config.update(time_alignment=False, query_method="query_reference")
+        return config
 
 
 class UnifyQuerySet(IterMixin, CompilerMixin):
+    @property
+    def done(self) -> bool | None:
+        return self._done
+
     def query_log_with_total(self) -> tuple[list[dict[str, Any]], int | None]:
         """查询原始明细及可信总数；无精确总数回执时返回 None。"""
         compiler = self.query.get_compiler(using=self.using)
@@ -519,7 +558,26 @@ class UnifyQuerySet(IterMixin, CompilerMixin):
     def __init__(self, query: UnifyQueryConfig = None):
         self.using = None
         self._result_cache = None
+        self._done: bool | None = None
         self.query = query or UnifyQueryConfig()
+
+    def __iter__(self):
+        if self.query.is_scroll:
+            self._result_cache = None
+        return super().__iter__()
+
+    def _fetch_all(self):
+        if not self.query.is_scroll:
+            return super()._fetch_all()
+        if self._result_cache is not None:
+            return
+
+        compiler = self.query.get_compiler(using=self.using)
+        _, params = compiler.as_sql()
+        records, done = QueryHelper.query_scroll_log(params)
+        self.query.clear_cache = False
+        self._result_cache = records
+        self._done = done
 
     def _clone(self) -> "UnifyQuerySet":
         query = self.query.clone()
@@ -549,9 +607,10 @@ class UnifyQuerySet(IterMixin, CompilerMixin):
         clone.query.set_end_time(clone.query.end_time - align_interval)
         return clone
 
-    def time_agg(self, is_time_agg: bool = True) -> "UnifyQuerySet":
+    def time_agg(self, is_time_agg: bool = True, *, exact_range: bool = False) -> "UnifyQuerySet":
+        """启用时间聚合时，exact_range 让首尾桶只统计原始查询范围内的数据，优先于 time_align。"""
         clone = self._clone()
-        clone.query.set_time_agg(is_time_agg)
+        clone.query.set_time_agg(is_time_agg, exact_range=exact_range)
         return clone
 
     def time_align(self, is_time_align: bool = True) -> "UnifyQuerySet":
@@ -563,6 +622,11 @@ class UnifyQuerySet(IterMixin, CompilerMixin):
     def is_es_batch(self, is_es_batch: bool = True) -> "UnifyQuerySet":
         clone = self._clone()
         clone.query.set_is_es_batch(is_es_batch)
+        return clone
+
+    def is_scroll(self, is_scroll: bool = True) -> "UnifyQuerySet":
+        clone = self._clone()
+        clone.query.set_is_scroll(is_scroll, clear_cache=is_scroll)
         return clone
 
     def func(self, _id: str, params: list[dict[str, Any]]) -> "UnifyQuerySet":

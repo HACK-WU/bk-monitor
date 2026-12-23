@@ -43,6 +43,7 @@ export default {
   请在左侧输入采集条件: 'Enter collection conditions on the left.',
   'Profiling 结果': 'Profiling results',
   '主机 IP': 'Host IP',
+  主机观测视图: 'Host observation view',
   '主机信息加载失败，请重试': 'Failed to load host information. Please retry.',
   // 与拨测的「任务名称」（Check name）同名但语义不同，加 trace- 作用域前缀区分，中文仍显示「任务名称」
   'trace-任务名称': 'Task name',
@@ -64,6 +65,10 @@ export default {
   '将使用当前配置发起一次采集，原有执行计划保持不变。':
     'Start a collection using the current configuration. The existing schedule will remain unchanged.',
   '已选择 {n} 个进程': '{n} processes selected',
+  '已选择 {processCount} 个进程，分布在 {hostCount} 台主机':
+    '{processCount} processes selected across {hostCount} hosts',
+  '主机 ID：{id}（IP 暂不可用）': 'Host ID: {id} (IP unavailable)',
+  '{host}（PID: {pids}）': '{host} (PID: {pids})',
   '已选择动态下发，无需具体选择进程': 'Dynamic matching is enabled. Selecting individual processes is not required.',
   已配置动态下发: 'Dynamic matching configured',
   '开启后保存匹配条件，在每次执行时重新匹配进程，无需选择具体进程':
@@ -151,6 +156,14 @@ export default {
   已读: 'Read',
   'Trace 助手': 'Trace Helper',
   请输入应用名称: 'Please enter the application name',
+  /** RUM 检索表格 */
+  '页面 URL': 'Page URL',
+  字段分析: 'Field analysis',
+  省略方式: 'Ellipsis mode',
+  /** RUM 检索详情 */
+  '无匹配的 Span': 'No matching spans',
+  '已有关联 Trace：': 'Related Trace: ',
+  '查看 Trace 详情': 'View Trace details',
   /** RUM 列表（设计稿文案） */
   '搜索 应用名称（域名）、应用别名、接入状态、应用状态、创建人、最近更新人':
     'Search application name (domain), alias, access status, application status, creator, last updater',
@@ -158,6 +171,100 @@ export default {
   'JS 错误率': 'JS error rate',
   'API 失败率': 'API failure rate',
   /** RUM 创建应用 */
+  有数据: 'Receiving data',
+  '无数据，': 'No data, ',
+  'AI 快速接入': 'Quick AI setup',
+  'AI 接入': 'AI setup',
+  手动接入: 'Manual setup',
+  '应用将创建在当前业务「{0}」下。': 'The application will be created in the current business, {0}.',
+  '应用名称（域名）': 'Application name (domain)',
+  '例如：shop.example.com': 'Example: shop.example.com',
+  默认复用应用域名: 'Defaults to the application domain',
+  '仅支持小写字母、数字、下划线、点和短横线，最多 50 个字符':
+    'Use up to 50 lowercase letters, digits, underscores, periods or hyphens.',
+  '应用名称校验失败，请重试': 'Could not check the application name. Try again.',
+  接入配置: 'Setup',
+  '创建并进入 AI 接入': 'Create and continue with AI',
+  创建并进入手动接入: 'Create and continue manually',
+  '上报 Token：': 'Reporting token: ',
+  '复制 Token': 'Copy token',
+  'Token:': 'Token:',
+  '获取 Token 失败': 'Failed to retrieve the token',
+  '编辑{0}': 'Edit {0}',
+  需要应用管理权限: 'Application management permission required',
+  '不同协议的数据格式和上报链路有所差异，请根据技术栈选择':
+    'Choose the protocol that matches your stack. Data formats and reporting paths vary by protocol.',
+  '安装 Skill': 'Install the Skill',
+  '首次接入时，先在业务前端仓库安装 SDK，再安装包内的 bk-rum-web Skill。已有兼容 SDK 时，可直接执行第二条命令。':
+    'Install the SDK in your frontend repository, then install the bundled bk-rum-web Skill. If you have a compatible SDK, run only the second command.',
+  安装命令: 'Installation commands',
+  复制安装命令: 'Copy commands',
+  '新装 Skill 后，在项目里新开代码助手会话。已有 Skill 可直接复制提示词。':
+    'After installation, start a new coding assistant chat in your project. If the Skill is already loaded, copy the prompt. ',
+  'Skill 安装说明': 'Skill installation guide',
+  复制接入提示词: 'Copy the setup prompt',
+  接入提示词: 'Setup prompt',
+  复制提示词: 'Copy prompt',
+  '将提示词粘贴到项目中已加载 bk-rum-web 的代码助手会话。':
+    'Paste the prompt into a coding assistant chat with bk-rum-web loaded in your project.',
+  '请向管理员获取 Collector 根地址，配置 transport.endpoint。':
+    'Ask your administrator for the Collector root URL to set transport.endpoint.',
+  '请使用 `bk-rum-web` Skill，在当前前端项目中接入蓝鲸真实用户监控（RUM）。':
+    'Use the `bk-rum-web` Skill to integrate BlueKing Real User Monitoring (RUM) into this frontend project.',
+  '业务：{0}（ID：{1}）': 'Business: {0} (ID: {1})',
+  '业务 ID：{0}': 'Business ID: {0}',
+  '应用名（`application.name`）：`{0}`': 'Application name (`application.name`): `{0}`',
+  '上报协议：OT': 'Reporting protocol: OT',
+  '上报地址（`transport.endpoint`）：{0}': 'Reporting endpoint (`transport.endpoint`): {0}',
+  '请向管理员获取 Collector 根地址。': 'Ask your administrator for the Collector root URL.',
+  接入要求: 'Integration requirements',
+  '阅读 `.agents/skills/bk-rum-web/SKILL.md` 及相关参考文档，若未安装，请提醒我按指引安装并重新开启会话。':
+    'Read `.agents/skills/bk-rum-web/SKILL.md` and the relevant references. If the Skill is missing, remind me to follow the installation guide and start a new chat.',
+  '识别项目框架、路由和环境配置，优先复用已有的 RUM 配置，确保 SDK 仅在浏览器端初始化一次。':
+    'Identify the framework, router and environment settings. Reuse existing RUM configuration where possible and initialize the SDK only once, in the browser.',
+  '从环境变量或运行时配置读取 RUM 写入 Token，缺失时提醒我配置，禁止明文写入代码。':
+    'Read the RUM write token from an environment variable or runtime configuration. If it is missing, remind me to configure it. Never hardcode the token.',
+  '优先在测试环境接入，遵循项目现有规范，尽量减少代码改动。':
+    'Start in a test environment, follow the project conventions and keep code changes to a minimum.',
+  接入验证: 'Verify the integration',
+  '访问页面并切换路由，确认 `POST /v1/rum` 请求返回 `2xx`，再提醒我在蓝鲸单击「检测数据」。':
+    'Visit a page and navigate to another route. Confirm that `POST /v1/rum` returns a `2xx` status, then remind me to click “Check data” in BlueKing.',
+  '完成后，列出修改的文件、待确认的配置和验证步骤。':
+    'When finished, list the changed files, settings to confirm and verification steps.',
+  验收数据: 'Verify data',
+  '打开已接入 SDK 的应用，刷新页面或切换路由，触发数据上报。':
+    'Open the application with the SDK installed. Refresh the page or navigate to another route to send data.',
+  '{0} · 最近 {1} 分钟': '{0} · Last {1} minutes',
+  复制失败: 'Copy failed',
+  检测数据: 'Check data',
+  重新检测: 'Check again',
+  '正在查询当前应用的上报数据…': 'Checking for data from this application…',
+  '最近 {0} 分钟未查到上报数据。请访问应用后稍等片刻，再重新检测。':
+    'No data found in the last {0} minutes. Visit the application, wait a moment and check again.',
+  '数据查询失败，请稍后重试。若仍失败，请确认你有当前应用的查看权限。':
+    'Could not query the data. Try again shortly. If the problem persists, check that you have permission to view this application.',
+  '已检测到应用上报数据，最新记录时间为 {0}。': 'Data found. The latest record is from {0}.',
+  '已检测到应用上报数据。': 'Data found for this application.',
+  如何排查上报问题: 'Troubleshoot data reporting',
+  '在浏览器 Network 面板中检查 POST /v1/rum 是否返回 2xx，并确认请求体中的 service.name 为 {0}。':
+    'In the browser Network panel, check that POST /v1/rum returns a 2xx status and service.name in the request body is {0}.',
+  '进入「数据探索 → RUM 检索」，选择当前业务和应用，查看最近 {0} 分钟内全部类型的 Span (OT) 记录。':
+    'In Data Exploration → RUM Search, select the current business and application and check all Span (OT) types for the last {0} minutes.',
+  '浏览器没有 POST': 'No POST request',
+  '检查 SDK 是否已启动、采集授权、会话采样和 View 是否已建立。':
+    'Check SDK startup, tracking consent, session sampling and whether a View exists.',
+  'OPTIONS 失败': 'OPTIONS failed',
+  '检查 Collector 的跨域配置是否允许页面 Origin、POST 和鉴权请求头。':
+    'Check whether Collector CORS settings allow the page origin, POST and authorization headers.',
+  'POST 返回 401 / 403': 'POST returns 401 / 403',
+  '核对 Token 与当前应用和环境是否匹配，SDK 会自动添加 Bearer。':
+    'Verify that the token matches the app and environment. The SDK adds Bearer automatically.',
+  'POST 返回 404': 'POST returns 404',
+  '核对 Collector 的网关前缀，初始化时填写根地址。':
+    'Check the Collector gateway prefix. Supply the root URL during initialization.',
+  'POST 返回 2xx，平台查不到': 'POST returns 2xx but no event appears',
+  '核对应用所属业务、应用名和上报地址。数据入库可能有延迟，请稍后重新检测。':
+    'Check the business, application name and reporting endpoint. Data may take a moment to appear. Check again shortly.',
   应用名称已存在: 'Application name already exists',
   应用别名不能为空: 'Application alias is required',
   '应用将创建在当前业务 「蓝鲸」 下，创建后进入 SDK 接入引导':
@@ -301,9 +408,13 @@ export default {
     'Enable profiling and report data to analyze service performance hotspots',
   '也可以上传本地文件，无需接入应用即可开始分析':
     'You can also upload a local file and start analysis without integrating an application',
+  '也可以上传本地文件，或主动采集主机进程的性能数据':
+    'You can also upload a local file, or actively collect performance data from host processes',
   选择应用服务: 'Select Application Service',
   分析本地文件: 'Analyze Local Files',
   '已上报数据？刷新列表': 'Already reporting data? Refresh the list',
+  '已上报数据？重新检测': 'Already reporting data? Check again',
+  '开启失败，请重试': 'Failed to enable Profiling. Please retry.',
   '上传 pprof 或 perf_script 文件，查看函数耗时与调用关系':
     'Upload a pprof or perf_script file to explore function timings and call relationships',
   '解析完成后自动展示分析结果，也可在上方选择其他文件':
@@ -373,6 +484,7 @@ export default {
   大小: 'Size',
   当前仅显示本次任务执行的采集结果: 'Only collection results from this execution are shown',
   '导出失败，请重试': 'Export failed. Please retry.',
+  '导出完整调用图 PNG': 'Export the full call graph as PNG',
   分享结果: 'Share results',
   '复制当前采集结果链接，访问者需登录并具有业务权限':
     'Copy the link to these collection results. Viewers must log in with business permissions.',
@@ -384,6 +496,7 @@ export default {
   加载下一批采集结果: 'Load more collection results',
   加载下一批任务执行记录: 'Load more execution records',
   '将当前可见火焰图保存为 PNG 图片': 'Save the visible flame graph as a PNG image',
+  '将完整调用图保存为 PNG 图片': 'Save the full call graph as a PNG image',
   '将使用本次执行的历史配置创建一次立即采集，原有执行计划保持不变。':
     'Start an immediate collection using the historical configuration of this execution. The existing schedule will remain unchanged.',
   结果可用: 'Results available',
@@ -408,6 +521,7 @@ export default {
   配置快照: 'Configuration snapshot',
   '切换采样类型：{name}': 'Switch sampling type: {name}',
   清除高亮并恢复完整火焰图: 'Clear highlights and restore the full flame graph',
+  清空筛选: 'Clear filters',
   清空筛选条件并重新查询: 'Clear filters and query again',
   请前往任务管理新建采集任务: 'Go to task management to create a collection task',
   请选择对比条件: 'Select comparison conditions',
@@ -434,6 +548,8 @@ export default {
   使用历史配置重新采集当前主机: 'Re-collect the current host using the historical configuration',
   使用历史配置重新执行本次采集: 'Re-run this collection using the historical configuration',
   '搜索 IP、进程名或 PID': 'Search IP, process name, or PID',
+  '搜索“{result}”，找到 {count} 条结果': 'Search "{result}", found {count} results',
+  '{label}：{value}': '{label}: {value}',
   搜索并高亮相同名称的函数: 'Search and highlight functions with the same name',
   '同一计划的上一轮采集仍在进行，本轮已跳过':
     'The previous round of this task is still running, so this round was skipped.',
@@ -444,6 +560,7 @@ export default {
     'Failed to fetch data from the Go pprof endpoint. Check the address, port, and whether pprof is enabled.',
   下次执行: 'Next execution',
   '下载 pprof 文件': 'Download pprof file',
+  '下载 pprof 文件或完整调用图': 'Download the pprof file or the full call graph',
   下载采集数据或当前火焰图: 'Download collection data or the current flame graph',
   '下载原始 pprof 文件': 'Download the original pprof file',
   '新建 Profiling 采集任务': 'Create Profiling collection task',
@@ -478,4 +595,53 @@ export default {
   重新加载图表数据: 'Reload chart data',
   重新执行: 'Re-run',
   'pprof 文件已生成，请查看浏览器下载列表': 'pprof file generated. Check your browser downloads.',
+  '查看 Session': 'View Session',
+  '查看 Trace': 'View Trace',
+  前往: 'Go to',
+  /** 告警详情的「AI 诊断」入口 */
+  'AI 诊断': 'AI Diagnosis',
+  异常程度: 'Anomaly score',
+  'Trace ID': 'Trace ID',
+  'Pattern:': 'Pattern:',
+  日志来源: 'Log source',
+  添加到聊天: 'Add to chat',
+  告警维度分析: 'Alert dimension analysis',
+  'Trace 链路分析': 'Trace analysis',
+  '事件分组 {0}': 'Event group {0}',
+  '事件 {0}': 'Event {0}',
+  '(共 {0} {1}事件，展示 Top{2} 如下)': '({0} {1} events, showing Top {2})',
+  发生时间: 'Occurrence time',
+  请输入你的问题: 'Enter your question',
+  '在页面上划词，可添加至聊天继续追问...': 'Select text on the page to add it to the chat and continue asking...',
+  前往配置: 'Go to configuration',
+  联系管理员: 'Contact administrator',
+  新会话: 'New chat',
+  历史会话: 'Chat history',
+  暂无历史会话: 'No chat history',
+  '暂未收到回复，可重新发送': 'No reply received yet, you can send it again',
+  模式切换: 'Switch mode',
+  侧边栏: 'Sidebar',
+  悬浮: 'Floating',
+  展开侧栏: 'Expand side panel',
+  收起侧栏: 'Collapse side panel',
+  自动生成命名: 'Auto-generate name',
+  请先发起会话: 'Start a conversation first',
+  '最小化，将缩成锚点': 'Minimize to an anchor',
+  恢复默认大小: 'Restore default size',
+  '帮我分析告警ID为{alarmId}的告警事件': 'Analyze the alert with ID {alarmId}',
+  '以下结论基于告警自身的观测数据：': 'Based on observations for this alert:',
+  新增会话: 'New chat',
+  当前已是新会话: 'Already a new chat',
+  '正在创建会话...': 'Creating chat...',
+  缩小高度: 'Reduce height',
+  恢复默认尺寸: 'Restore default size',
+  请输入新的会话名称: 'Enter a new chat name',
+  搜索会话名称: 'Search chat names',
+  '3天前': '3 days ago',
+  '5天前': '5 days ago',
+  '1周前': '1 week ago',
+  更早: 'Earlier',
+  暂无对话: 'No chats yet',
+  '确认删除会话 ?': 'Delete this chat?',
+  '删除操作无法撤回，请谨慎操作!': 'Deletion cannot be undone. Proceed with caution!',
 };

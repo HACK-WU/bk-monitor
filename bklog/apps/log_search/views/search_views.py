@@ -45,6 +45,12 @@ from apps.iam.handlers.drf import (
     PlatformAwareIndexSearchPermission,
     ViewBusinessPermission,
 )
+from apps.log_clustering.handlers.quix.query import (
+    apply_query_scope,
+    get_query_runtime,
+    result_query,
+    signature_condition,
+)
 from apps.log_search.constants import (
     FEATURE_ASYNC_EXPORT_COMMON,
     FEATURE_ASYNC_EXPORT_NOTIFY_TYPE,
@@ -281,7 +287,11 @@ class SearchViewSet(APIViewSet):
             if "space_uid" in item:
                 attribute["space_uid"] = item["space_uid"]
             resources.append(
-                [ResourceEnum.INDICES.create_simple_instance(instance_id=item["index_set_id"], attribute=attribute)]
+                [
+                    ResourceEnum.INDICES.create_simple_instance(
+                        instance_id=item["index_set_id"], attribute=attribute, path_bk_biz_id=item.get("bk_biz_id")
+                    )
+                ]
             )
 
         if not resources:
@@ -418,7 +428,17 @@ class SearchViewSet(APIViewSet):
         }
         """
         data = self.params_valid(SearchAttrSerializer)
-        _apply_index_set_search_bk_biz_id(self.get_object(), data, request)
+        index_set = self.get_object()
+        _apply_index_set_search_bk_biz_id(index_set, data, request)
+        signature_filter = any(signature_condition(item.get("field", "")) for item in data.get("addition", []))
+        if signature_filter or "__dist_05" in (data.get("keyword") or ""):
+            runtime = get_query_runtime(index_set_id)
+            if runtime and (signature_filter or runtime.is_bkdata):
+                apply_query_scope(index_set, data, request)
+                if not runtime.active_config:
+                    raise serializers.ValidationError(_("聚类配置尚未生效"))
+                query_handler = result_query(index_set_id, runtime.active_config, data)
+                return Response(query_handler.search())
         if data.get("is_scroll_search"):
             search_handler = SearchHandlerEsquery(index_set_id, data)
             return Response(search_handler.scroll_search())
@@ -1911,9 +1931,8 @@ class SearchViewSet(APIViewSet):
             source_app_code=get_request_app_code(),
             export_type=ExportType.ASYNC,
         )
-        external_username = get_request_external_username()
-        if external_username:
-            query_set = query_set.filter(created_by=external_username)
+        username = get_request_external_username() or get_request_username()
+        query_set = query_set.filter(created_by=username)
 
         async_task = query_set.first()
         if not async_task:
@@ -2256,4 +2275,10 @@ class SearchViewSet(APIViewSet):
             }
         """
         data = self.params_valid(SearchLogForCodeSerializer)
+        token_space_uid = getattr(request, "codecc_token_space_uid", None)
+        if token_space_uid is not None:
+            index_set = LogIndexSet.objects.get(pk=index_set_id)
+            _, search_space_uid = LogIndexSet.resolve_search_scope(index_set, data.get("bk_biz_id"))
+            if token_space_uid != search_space_uid:
+                raise PermissionDenied(_("日志检索令牌不适用于当前空间"))
         return Response(UnifyQueryHandler.search_log_for_code(index_set_id, data))

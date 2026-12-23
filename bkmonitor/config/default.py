@@ -14,9 +14,10 @@ import importlib
 import json
 import ntpath
 import os
+import re
 import sys
 import warnings
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from bkcrypto import constants
 from bkcrypto.symmetric.options import AESSymmetricOptions, SM4SymmetricOptions
@@ -98,8 +99,10 @@ INSTALLED_APPS = (
 MIDDLEWARE += ()  # noqa
 
 # 跨域配置
-CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOWED_ORIGINS = []
+CORS_ALLOWED_ORIGIN_REGEXES = []
 
 # 默认数据库AUTO字段类型
 DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
@@ -152,6 +155,33 @@ else:
     APP_ID = APP_CODE = get_env_or_raise("BK_MONITOR_APP_CODE", default="bk_bkmonitorv3")
     APP_TOKEN = SECRET_KEY = get_env_or_raise("BK_MONITOR_APP_SECRET", default="")
     BACKEND_APP_CODE = APP_CODE
+
+# Kernel RPC uses verified gateway application identities. Doris SQL writes need
+# a separate deployment-level grant in addition to the Admin application's grant.
+_default_internal_admin_app_codes = f"{APP_CODE},{BACKEND_APP_CODE},bk_monitor,bk_monitorv3,bk_bkmonitorv3,bkmonitorv3"
+KERNEL_RPC_ADMIN_APP_CODES = frozenset(
+    code.strip()
+    for code in os.getenv("BKAPP_KERNEL_RPC_ADMIN_APP_CODES", _default_internal_admin_app_codes).split(",")
+    if code.strip()
+)
+KERNEL_RPC_GSE_READ_APP_CODES = frozenset(
+    code.strip()
+    for code in os.getenv("BKAPP_KERNEL_RPC_GSE_READ_APP_CODES", "bk_log_search,log-search-4").split(",")
+    if code.strip()
+)
+KERNEL_RPC_DORIS_WRITE_APP_CODES = frozenset(
+    code.strip() for code in os.getenv("BKAPP_KERNEL_RPC_DORIS_WRITE_APP_CODES", "").split(",") if code.strip()
+)
+# Verified monitor identities share default management access;
+# deployments can still restrict or expand them via environment variables.
+BKM_CLI_ADMIN_APP_CODES = frozenset(
+    code.strip()
+    for code in os.getenv("BKAPP_BKM_CLI_ADMIN_APP_CODES", _default_internal_admin_app_codes).split(",")
+    if code.strip()
+)
+BKM_CLI_READ_APP_CODES = frozenset(
+    code.strip() for code in os.getenv("BKAPP_BKM_CLI_READ_APP_CODES", "bkm-cli").split(",") if code.strip()
+)
 
 # 项目配置
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -497,9 +527,14 @@ SKIP_PLUGIN_DEBUG = False
 # 统一查询模块配置
 UNIFY_QUERY_URL = f"http://{os.getenv('BK_MONITOR_UNIFY_QUERY_HOST')}:{os.getenv('BK_MONITOR_UNIFY_QUERY_PORT')}/"
 UNIFY_QUERY_ROUTING_RULES = []
+# 单次下推到 unify-query 的监控目标展开后最大实例数上限（默认 0 表示不限制，可按实测画像或应急需求通过全局配置热开）
+UNIFY_QUERY_MAX_TARGET_INSTANCES = 0
+# Named native-query endpoints scoped to this installation (for example, test).
+ADMIN_UNIFY_QUERY_TARGETS = {}
 
 # bk-monitor-worker api 地址
 BMW_API_URL = os.getenv("BMW_API_URL", "http://bk-monitor-bk-monitor-worker-web-service:10211")
+ENABLE_BMW_ROUTE_REFRESH = os.getenv("ENABLE_BMW_ROUTE_REFRESH", "false").lower() == "true"
 
 # 告警缓存刷新任务的业务并发度
 ALARM_CACHE_REFRESH_BIZ_CONCURRENT = 3
@@ -565,14 +600,11 @@ APM_BEST_PRACTICE_URL = ""
 APM_METRIC_DESCRIPTION_URL = ""
 APM_FUNC_INTRODUCTION_URL = ""
 
-# RUM config
-RUM_ACCESS_URL = ""
-RUM_FUNC_INTRODUCTION_URL = ""
-
 APM_APDEX_T_VALUE = 800
 APM_SAMPLING_PERCENTAGE = 100
 APM_APP_QPS = 500
 
+# APM 和 RUM 应用事件共用同一个上报目标。
 APM_CUSTOM_EVENT_REPORT_CONFIG = {}
 
 # 新建应用时，指定存储集群的路由规则
@@ -649,7 +681,8 @@ APM_RESOURCE_FILTER_METRICS_ENABLED_APPS = {}
 APM_RESOURCE_FILTER_LOGS_ENABLED_APPS = {}
 APM_EBPF_ENABLED = False
 APM_TRPC_ENABLED = False
-# {2:["app1", "app2"], 3:["app_name"]}
+# 按业务配置 tRPC Trace 检索预设；应用列表包含 "*" 时表示该业务下全部应用
+# {"2": ["app1", "app2"], "3": ["*"]}
 APM_TRPC_APPS = {}
 APM_BMW_DEPLOY_BIZ_ID = 0
 # 在列表中业务，才会创建虚拟指标， [2]
@@ -685,10 +718,9 @@ BK_DATA_TOKEN_SALT = "bk"
 BK_DATA_AES_IV = b"bkbkbkbkbkbkbkbk"
 
 # RUM config
-RUM_ENABLED = False
-RUM_ACCESS_URL = ""
-RUM_BEST_PRACTICE_URL = ""
-RUM_METRIC_DESCRIPTION_URL = ""
+# 按优先级配置浏览器可访问的上报根地址（不含 /v1/rum）和别名。
+RUM_REPORT_ENDPOINTS = []
+RUM_GUIDE_URLS = {}
 
 RUM_KAFKA_CLUSTER_ID = None
 RUM_ELASTICSEARCH_CLUSTER_ID = None
@@ -697,8 +729,6 @@ RUM_APP_DEFAULT_ES_RETENTION = 7
 RUM_APP_DEFAULT_ES_SLICE_LIMIT = 100
 RUM_APP_DEFAULT_ES_REPLICAS = 0
 RUM_APP_DEFAULT_ES_SHARDS = 3
-
-RUM_CUSTOM_EVENT_REPORT_CONFIG = {}
 
 # ==============================================================================
 # elasticsearch for fta
@@ -1302,9 +1332,10 @@ if not BK_DOCS_SITE_URL.endswith("/"):
 DOC_HOST = "https://bk.tencent.com/docs/"
 
 # 版本差异变量
-if PLATFORM == "community" and not os.getenv("BK_DOCS_URL_PREFIX"):
+if PLATFORM == "community" and not os.getenv("BK_DOCS_SITE_URL"):
     BK_DOCS_SITE_URL = DOC_HOST
 
+ESB_DISABLED = os.getenv("BKPAAS_ESB_ENABLED", "").strip().lower() == "false"
 CMDB_USE_APIGW = os.getenv("BKAPP_CMDB_USE_APIGW", "false").lower() == "true"
 CMDB_API_BASE_URL = os.getenv("BKAPP_CMDB_API_BASE_URL", "")
 CMSI_API_BASE_URL = os.getenv("BKAPP_CMSI_API_BASE_URL", "")
@@ -1317,8 +1348,6 @@ MONITOR_API_BASE_URL = os.getenv("BKAPP_MONITOR_API_BASE_URL", "")
 NEW_MONITOR_API_BASE_URL = os.getenv("BKAPP_NEW_MONITOR_API_BASE_URL", "")
 # bkdata api base url
 BKDATA_API_BASE_URL = os.getenv("BKAPP_BKDATA_API_BASE_URL", "")
-# RecordRule V4 Flow 专用网关，未配置时沿用公共 BKBase 网关
-BKDATA_RECORD_RULE_API_BASE_URL = os.getenv("BKAPP_BKDATA_RECORD_RULE_API_BASE_URL", "")
 # RecordingRule V4 动态配置的静态默认值，source 按实际 Flow 去重，rules 按 group 条数计数。
 RECORD_RULE_V4_CONFIG = {"max_sources": 20, "max_rules": 20}
 # bkdata api only for query data (not required)
@@ -1402,6 +1431,63 @@ BK_CI_URL = os.getenv("BK_CI_URL") or os.getenv("BKAPP_BK_CI_URL", "")
 BKCI_APP_CODE = os.getenv("BKCI_APP_CODE")
 BKCI_APP_SECRET = os.getenv("BKCI_APP_SECRET")
 BK_MONITOR_HOST = os.getenv("BK_MONITOR_HOST", "{}/o/bk_monitorv3/".format(BK_PAAS_HOST.rstrip("/")))
+
+
+def build_cors_origin_settings(*candidate_sources: str) -> tuple[list[str], list[str]]:
+    """Build normalized exact origins and anchored wildcard regexes for django-cors-headers."""
+    origins: list[str] = []
+    origin_regexes: list[str] = []
+    seen_origins: set[str] = set()
+    seen_regexes: set[str] = set()
+
+    for source in candidate_sources:
+        if not source:
+            continue
+        for raw_item in str(source).split("|"):
+            candidate = raw_item.strip()
+            if not candidate:
+                continue
+            parsed = urlsplit(candidate)
+            scheme = parsed.scheme.lower()
+            netloc = parsed.netloc.strip()
+            if scheme not in ("http", "https") or not netloc:
+                continue
+            if "@" in netloc or parsed.username is not None or parsed.password is not None:
+                continue
+            try:
+                port = parsed.port
+            except ValueError:
+                continue
+
+            if "*" in netloc:
+                host = (parsed.hostname or "").lower()
+                if not host.startswith("*."):
+                    continue
+                suffix = host[2:]
+                if not suffix or "*" in suffix or "." not in suffix or suffix.startswith(".") or suffix.endswith("."):
+                    continue
+                port_part = f":{port}" if port is not None else ""
+                pattern = rf"^{re.escape(scheme)}://(?:[^/.]+\.)+{re.escape(suffix)}{port_part}$"
+                if pattern not in seen_regexes:
+                    seen_regexes.add(pattern)
+                    origin_regexes.append(pattern)
+                continue
+
+            origin = f"{scheme}://{netloc}"
+            if origin not in seen_origins:
+                seen_origins.add(origin)
+                origins.append(origin)
+
+    return origins, origin_regexes
+
+
+CORS_ALLOWED_ORIGINS, CORS_ALLOWED_ORIGIN_REGEXES = build_cors_origin_settings(
+    BK_PAAS_HOST,
+    BK_MONITOR_HOST,
+    BKLOGSEARCH_HOST,
+    os.environ.get("BKAPP_CSRF_TRUSTED_ORIGINS", ""),
+    os.environ.get("BKAPP_CORS_ALLOWED_ORIGINS", ""),
+)
 ACTION_DETAIL_URL = f"{BK_MONITOR_HOST}?bizId={{bk_biz_id}}#/event-center/action-detail/{{action_id}}"
 EVENT_CENTER_URL = urljoin(
     BK_MONITOR_HOST,
@@ -1413,6 +1499,8 @@ MAIL_REPORT_URL = urljoin(BK_MONITOR_HOST, "#/email-subscriptions")
 BK_INCIDENT_APIGW_URL = os.getenv("BKAPP_INCIDENT_APIGW_URL", "")
 # BKFara 源码分析使用独立 APIGW；联调环境由 BKFara 提供具体地址。
 BKFARA_APIGW_BASE_URL = os.getenv("BKAPP_BKFARA_APIGW_BASE_URL") or os.getenv("BKFARA_APIGW_BASE_URL", "")
+# 降噪查询保持 TLS 校验；内部 CA 可通过部署环境传入受信任的证书文件。
+BKFARA_CA_BUNDLE = os.getenv("BKAPP_BKFARA_CA_BUNDLE") or os.getenv("BKFARA_CA_BUNDLE", "")
 # 源码分析流水线访问监控的环境；部署阶段（prod/stag）不能区分目标集群。
 # 默认沿用模板的 bkte，BKOP 部署需显式配置为 bkop。
 BKAI_MCP_ENV = os.getenv("BKAPP_BKAI_MCP_ENV") or os.getenv("BKAI_MCP_ENV") or "bkte"
@@ -1665,6 +1753,38 @@ AIDEV_AGENT_ENABLE_LANGFUSE = False  # 是否开启langfuse上报
 AIDEV_AGENT_MCP_REQUEST_HEADER_VALUE = os.getenv("BK_AIDEV_AGENT_MCP_REQUEST_HEADER_VALUE", "bkm-mcp-client")
 # AIAgent内容生成关键字
 AIDEV_AGENT_AI_GENERATING_KEYWORD = "生成中"
+# Hermes SDK 由获授权的运行镜像提供；公共构建不声明私有包依赖。
+AI_AGENT_BACKEND = os.getenv("AI_AGENT_BACKEND", "aidev")
+# Enable with the AG-UI frontend upgrade; legacy clients retain their protocol.
+AI_AGENT_STREAM_PROTOCOL = os.getenv("AI_AGENT_STREAM_PROTOCOL", "legacy")
+AI_AGENT_HERMES_HOME = os.getenv("AI_AGENT_HERMES_HOME", "/tmp/bkmonitor-hermes")
+AI_AGENT_HERMES_MAX_ITERATIONS = int(os.getenv("AI_AGENT_HERMES_MAX_ITERATIONS", "15"))
+AI_AGENT_HERMES_ACCESS_TOKEN = os.getenv("AI_AGENT_HERMES_ACCESS_TOKEN", "")
+AI_AGENT_HERMES_LLM_API_KEY = os.getenv("AI_AGENT_HERMES_LLM_API_KEY", "")
+AI_AGENT_HERMES_LLM_BASE_URL = os.getenv("AI_AGENT_HERMES_LLM_BASE_URL", "")
+AI_AGENT_HERMES_LLM_MODEL = os.getenv("AI_AGENT_HERMES_LLM_MODEL", "")
+AI_AGENT_HERMES_LLM_PROVIDER = os.getenv("AI_AGENT_HERMES_LLM_PROVIDER", "")
+AI_AGENT_HERMES_LLM_REASONING_EFFORT = os.getenv("AI_AGENT_HERMES_LLM_REASONING_EFFORT", "")
+AI_AGENT_HERMES_LLM_TEMPERATURE = os.getenv("AI_AGENT_HERMES_LLM_TEMPERATURE", "")
+AI_AGENT_OTEL_ENABLED = os.getenv("AI_AGENT_OTEL_ENABLED", "false").lower() == "true"
+AI_AGENT_OTEL_CAPTURE_CONTENT = os.getenv("AI_AGENT_OTEL_CAPTURE_CONTENT", "false").lower() == "true"
+AI_WHALE_TRACE_URL = os.getenv("AI_WHALE_TRACE_URL", "")
+AI_WHALE_TRACE_APM_APP_NAME = os.getenv("AI_WHALE_TRACE_APM_APP_NAME", "")
+AI_WHALE_TRACE_APM_BIZ_ID = os.getenv("AI_WHALE_TRACE_APM_BIZ_ID", "")
+AI_AGENT_STREAM_HEARTBEAT_INTERVAL_SECONDS = float(os.getenv("AI_AGENT_STREAM_HEARTBEAT_INTERVAL_SECONDS", "10"))
+AI_AGENT_TOOL_TIMEOUT_SECONDS = float(os.getenv("AI_AGENT_TOOL_TIMEOUT_SECONDS", "30"))
+AI_AGENT_TOOL_RESULT_MODEL_LIMIT = int(os.getenv("AI_AGENT_TOOL_RESULT_MODEL_LIMIT", "24000"))
+AI_AGENT_USE_AIDEV_ROLE_PROMPT = os.getenv("AI_AGENT_USE_AIDEV_ROLE_PROMPT", "true").lower() == "true"
+AI_AGENT_INLINE_OBSERVABILITY_TOOLS_ENABLED = (
+    os.getenv("AI_AGENT_INLINE_OBSERVABILITY_TOOLS_ENABLED", "true").lower() == "true"
+)
+AI_WHALE_GENERATIVE_UI_ENABLED = os.getenv("AI_WHALE_GENERATIVE_UI_ENABLED", "false").lower() == "true"
+AI_WHALE_GENERATIVE_UI_COMPONENT_PREFIX = os.getenv("AI_WHALE_GENERATIVE_UI_COMPONENT_PREFIX", "alert")
+AI_WHALE_GENERATIVE_UI_TTL_SECONDS = int(os.getenv("AI_WHALE_GENERATIVE_UI_TTL_SECONDS", str(30 * 24 * 3600)))
+AI_WHALE_GENERATIVE_UI_REQUIRE_DB = os.getenv("AI_WHALE_GENERATIVE_UI_REQUIRE_DB", "false").lower() == "true"
+AI_WHALE_GENERATIVE_UI_STREAM_CHUNK_DELAY = float(os.getenv("AI_WHALE_GENERATIVE_UI_STREAM_CHUNK_DELAY", "0"))
+AI_WHALE_ALERT_ANALYSIS_MOCK_ENABLED = os.getenv("AI_WHALE_ALERT_ANALYSIS_MOCK_ENABLED", "false").lower() == "true"
+AI_WHALE_ALERT_ANALYSIS_MOCK_SCENARIO = os.getenv("AI_WHALE_ALERT_ANALYSIS_MOCK_SCENARIO", "full")
 # OpenClaw 自愈分析 MCP 配置
 OPENCLAW_RECOVERING_BK_BIZ_ID = 0
 OPENCLAW_RECOVERING_APM_APP_NAME = ""
@@ -1687,6 +1807,19 @@ MCP_LOG_IAM_PROFILE: dict = {}
 MCP_MAX_TIME_SPAN_SECONDS = 86400  # MCP 查询跨度限制
 # MCP Resource 专用 JSON 响应大小上限，单位为字节。
 MCP_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+# MCP 入口限频配置（默认关闭且规则为空，按需在全局配置中动态开启与配置）。
+MCP_RATE_LIMIT_CONFIG: dict = {
+    "enabled": False,
+    "dry_run": False,
+    "window_seconds": 60,
+    "default_tool_limit": 0,
+    "user_limit": 0,
+    "tool_limits": {},
+    "user_overrides": {},
+    "blocked_users": [],
+    "whitelist_users": [],
+    "exempt_tools": [],
+}
 # APM Profiling 数据密度高(秒级采样, 单服务每分钟可达数 MB), 单独收紧 MCP 查询跨度上限
 # 避免: 数据量爆炸 / LLM 上下文超限 / 下游 doris 查询超时
 APM_PROFILING_MCP_MAX_TIME_SPAN_SECONDS = 30 * 60
@@ -1751,6 +1884,10 @@ if not os.getenv("BK_API_URL_TMPL"):
     os.environ["BK_API_URL_TMPL"] = f"{BK_COMPONENT_API_URL}/api/{{api_name}}"
 
 BK_API_URL_TMPL = os.getenv("BK_API_URL_TMPL")
+if ESB_DISABLED:
+    # PaaS（含插件）和蓝盾优先使用部署指定的网关，缺省时禁止回退到组件 API。
+    PAASV3_APIGW_BASE_URL = PAASV3_APIGW_BASE_URL or BK_API_URL_TMPL.format(api_name="bkpaas3").rstrip("/") + "/prod/"
+    DEVOPS_API_BASE_URL = DEVOPS_API_BASE_URL or BK_API_URL_TMPL.format(api_name="devops").rstrip("/") + "/prod/"
 
 # 内网collector域名
 INNER_COLLOCTOR_HOST = ""
@@ -1767,6 +1904,9 @@ ES_CLUSTER_BLACKLIST = []
 
 # BCS 数据合流配置， 默认为 不启用
 BCS_DATA_CONVERGENCE_CONFIG = {}
+
+# BCS 全量导入时经确认的规则改名，键和值分别为 rule/ 下的旧、新相对路径。
+BCS_RULE_PATH_MIGRATIONS = {}
 
 # 独立的vm集群的空间列表
 SINGLE_VM_SPACE_ID_LIST = []
@@ -1795,14 +1935,38 @@ BK_MONITOR_API_HOST = os.getenv("BKAPP_BK_MONITOR_API_HOST", "http://monitor.bkm
 # 网关管理员
 APIGW_MANAGERS = f"[{','.join(os.getenv('BKAPP_APIGW_MANAGERS', 'admin').split(','))}]"
 
+
+def _fta_clean_data_ids(enabled, all_sources):
+    if not enabled or all_sources:
+        return set()
+    try:
+        return {int(value) for value in os.getenv("FTA_CLEAN_DATA_IDS", "").split(",") if value.strip()}
+    except ValueError as exc:
+        raise ImproperlyConfigured("FTA_CLEAN_DATA_IDS must be a comma-separated list of integer DataIDs") from exc
+
+
+# 由 bk-monitor-worker 接管的标准告警源停止发布 Transfer 配置
+FTA_CLEAN_ENABLED = os.getenv("FTA_CLEAN_ENABLED", "false").lower() == "true"
+FTA_CLEAN_ALL = os.getenv("FTA_CLEAN_ALL", "false").lower() == "true"
+FTA_CLEAN_DATA_IDS = _fta_clean_data_ids(FTA_CLEAN_ENABLED, FTA_CLEAN_ALL)
+
 # 是否启用新版的数据链路，默认开启
 ENABLE_V2_VM_DATA_LINK = os.getenv("ENABLE_V2_VM_DATA_LINK", "true").lower() == "true"
-# 插件数据是否启用接入V4链路，默认开启
-ENABLE_PLUGIN_ACCESS_V4_DATA_LINK = os.getenv("ENABLE_PLUGIN_ACCESS_V4_DATA_LINK", "true").lower() == "true"
 # 是否让拨测默认接入独立 BKData 链路，默认开启
 ENABLE_UPTIMECHECK_BKDATA = os.getenv("ENABLE_UPTIMECHECK_BKDATA", "true").lower() == "true"
-# APM Tracing 是否启用 BKBase 数据链路（仅对新创建的 APM 应用生效，存量应用不自动切换）
-ENABLE_NEW_APM_APP_BKDATA_TRACING = os.getenv("ENABLE_NEW_APM_APP_BKDATA_TRACING", "false").lower() == "true"
+# APM Tracing 是否启用 BKBase 数据链路（仅对新创建的 APM 应用生效，存量应用不自动切换），默认开启
+ENABLE_NEW_APM_APP_BKDATA_TRACING = os.getenv("ENABLE_NEW_APM_APP_BKDATA_TRACING", "true").lower() == "true"
+# RUM 是否启用 BKBase 数据链路（仅对新创建的 RUM 应用生效，存量应用不自动切换），默认开启
+ENABLE_NEW_RUM_APP_BKDATA = os.getenv("ENABLE_NEW_RUM_APP_BKDATA", "true").lower() == "true"
+# APM Trace 尾部采样是否使用 BKBase V4 资源接入，默认开启；设置环境变量为 false 并重启可回退 V3（不在全局配置中）。
+ENABLE_APM_TRACE_TAIL_SAMPLING_V4 = os.getenv("ENABLE_APM_TRACE_TAIL_SAMPLING_V4", "true").lower() == "true"
+# APM Trace V4 尾部采样依赖的 BKBase 资源，集中在一个全局配置里维护：
+# - kafka_channel：前置 RT 绑定的 inner KafkaChannel，格式为 tenant/namespace/name；
+# - stream_cluster：Flink 计算集群（如 StreamCluster/bkmonitor/stream-bkmonitor-cluster），为空时由 BKBase 选择默认集群。
+APM_TRACE_TAIL_SAMPLING_V4_RESOURCES = {
+    "kafka_channel": "default/bkbase/bkmonitor-bkbase-inner",
+    "stream_cluster": "StreamCluster/bkmonitor/stream-bkmonitor-cluster",
+}
 # 是否启用influxdb，默认关闭
 ENABLE_INFLUXDB_STORAGE = os.getenv("BKAPP_ENABLE_INFLUXDB_STORAGE", "false").lower() == "true"
 # 是否开启空间内置数据链路初始化
@@ -1868,6 +2032,8 @@ METADATA_REQUEST_ES_TIMEOUT_SECONDS = 10
 
 # 是否开启计算平台RT元信息同步任务
 ENABLE_SYNC_BKBASE_META_TASK = False
+# BKBase 结果表列表与详情查询，未迁移环境沿用 v3
+ENABLE_BKBASE_RESULT_TABLE_V4 = False
 # 同步计算平台RT元信息时的黑名单业务ID列表(计算平台自身业务ID）
 SYNC_BKBASE_META_BLACK_BIZ_ID_LIST = []
 # 同步计算平台RT元信息时的单轮拉取业务ID个数
@@ -1878,6 +2044,7 @@ SYNC_BKBASE_META_SUPPORTED_STORAGE_TYPES = ["mysql", "tspider", "hdfs"]
 # access数据批量处理
 ACCESS_DATA_BATCH_PROCESS_SIZE = 50000
 ACCESS_DATA_BATCH_PROCESS_THRESHOLD = 0
+ACD_SINGLE_TIMESTAMP_STRATEGY_IDS = []
 
 # metadata请求es超时配置, 单位为秒，默认10秒
 # 格式: {default: 10, 集群域名: 20}
@@ -1903,6 +2070,8 @@ ENABLE_CHECK_RESULT_CLEAN_HSCAN = False
 CHECK_RESULT_CLEAN_HSCAN_COUNT = 256
 CHECK_RESULT_CLEAN_HSCAN_MAX_FIELDS = 2048
 CHECK_RESULT_CLEAN_PIPELINE_COMMAND_LIMIT = 256
+# 每半小时（:17/:47，避开例行清理和 BCS 同步时刻）额外裁剪的策略 ID，最多 20 个，单次任务内按序处理。空列表保持原有清理频率。
+CHECK_RESULT_TRIM_STRATEGY_IDS = []
 
 # 支持来源 APIGW 列表
 FROM_APIGW_NAME = os.getenv("FROM_APIGW_NAME", "bk-monitor")
@@ -1959,9 +2128,6 @@ K8S_V2_BIZ_LIST = []
 
 # RUM 灰度列表，关闭灰度: [0] 或删除该配置
 RUM_BIZ_LIST = []
-
-# Profiling 主动采集灰度列表，关闭灰度: [0] 或删除该配置
-ACTIVE_PROFILING_BIZ_LIST = []
 
 # Profiling 主动采集下发的 bkmonitorbeat 插件版本
 ACTIVE_PROFILING_PLUGIN_VERSION = "latest"
@@ -2038,7 +2204,7 @@ HOME_PAGE_ALARM_GRAPH_LIMIT = 10
 
 # 是否启用多租户模式
 ENABLE_MULTI_TENANT_MODE = os.getenv("ENABLE_MULTI_TENANT_MODE", "false").lower() == "true"
-BK_ADMIN_USERNAME = os.getenv("BK_ADMIN_USERNAME", "bk_admin")
+BK_ADMIN_USERNAME = os.getenv("BK_ADMIN_USERNAME")
 # 自定义格式 VM 链路使用的 inner KafkaChannel，key 为 "<tenant>:<namespace>"。
 BKBASE_INNER_KAFKA_CHANNEL_MAP = json.loads(os.getenv("BKBASE_INNER_KAFKA_CHANNEL_MAP", "{}"))
 # 是否启用全局租户（blueapps依赖）
@@ -2055,6 +2221,9 @@ ENABLE_AIOPS_EVENT_CENTER_BIZ_LIST = []
 
 # 用户管理web api地址
 BK_USER_WEB_API_URL = os.getenv("BK_USER_WEB_API_URL") or f"{BK_COMPONENT_API_URL}/api/bk-user-web/prod/"
+BK_USER_WEB_API_URL_FRONTEND = (
+    os.getenv("BK_USER_WEB_API_URL") or f"{BK_COMPONENT_API_URL_FRONTEND.rstrip('/')}/api/bk-user-web/prod/"
+)
 
 # GSE消息槽
 GSE_SLOT_ID = int(os.getenv("GSE_SLOT_ID", 0))
@@ -2101,9 +2270,29 @@ def _parse_aiops_sas_threshold(name, default):
 AIOPS_SAS_FATAL_THRESHOLD = _parse_aiops_sas_threshold("BKAPP_AIOPS_SAS_FATAL_THRESHOLD", 0.8)
 AIOPS_SAS_WARNING_THRESHOLD = _parse_aiops_sas_threshold("BKAPP_AIOPS_SAS_WARNING_THRESHOLD", 0.5)
 # bkfara apigew地址
+# 严格模式仅按策略灰度，复用已有 KPI 请求入口。
+AIOPS_KPI_STRICT_SDK_STRATEGY_IDS = {
+    strategy_id.strip()
+    for strategy_id in os.getenv("BKAPP_AIOPS_KPI_STRICT_SDK_STRATEGY_IDS", "").split(",")
+    if strategy_id.strip()
+}
+AIOPS_KPI_STRICT_SDK_ROLLBACK_IDS = {
+    strategy_id.strip()
+    for strategy_id in os.getenv("BKAPP_AIOPS_KPI_STRICT_SDK_ROLLBACK_IDS", "").split(",")
+    if strategy_id.strip()
+}
+
+AIOPS_KPI_PREDICTION_LOG_STRATEGY_IDS = {
+    strategy_id.strip()
+    for strategy_id in os.getenv("BKAPP_AIOPS_KPI_PREDICTION_LOG_STRATEGY_IDS", "").split(",")
+    if strategy_id.strip()
+}
+
 BKFARA_AIOPS_SERVICE_USE_APIGW = bool(str(os.getenv("BKFARA_AIOPS_SERVICE_USE_APIGW", False)).lower() == "true")
 BKFARA_AIOPS_SERVICE_APIGW_HOST = os.getenv("BKFARA_AIOPS_SERVICE_APIGW_HOST", "")
 BKFARA_AIOPS_SERVICE_HOST_PREFIX = os.getenv("BKFARA_AIOPS_SERVICE_HOST_PREFIX", "")
+# 严格 KPI 的部署资源名（网关路径段 / 直连 Service 后缀），不改变算法模型名。
+BKFARA_AIOPS_STRICT_KPI_RESOURCE = os.getenv("BKFARA_AIOPS_STRICT_KPI_RESOURCE", "").strip() or "kpi-bkm"
 
 # 在同步bkbase集群信息时，是否进行更新
 SYNC_BKBASE_CLUSTER_INFO_UPDATE = os.getenv("SYNC_BKBASE_CLUSTER_INFO_UPDATE", "false").lower() == "true"

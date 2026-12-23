@@ -26,7 +26,7 @@ from django.utils.deprecation import MiddlewareMixin
 from rest_framework.authentication import SessionAuthentication
 
 from bkmonitor.models import ApiAuthToken, AuthType
-from bkmonitor.utils.user import get_admin_username
+from bkmonitor.utils.user import get_admin_username, get_backend_username
 from constants.common import DEFAULT_TENANT_ID
 from core.drf_resource import api
 from core.errors.api import BKAPIError
@@ -124,9 +124,6 @@ class BkJWTClient:
         except Exception as e:  # pylint: disable=broad-except
             return False, f"jwt content parse header error: {e}"
 
-        # jwt算法
-        algorithm = headers.get("alg") or self.ALGORITHM
-
         # 根据app_code获取公钥
         public_key = self.public_keys.get(headers.get("kid", ""))
         if not public_key:
@@ -134,7 +131,7 @@ class BkJWTClient:
 
         # jwt内容解析
         try:
-            result = jwt.decode(raw_content, public_key, algorithms=algorithm)
+            result = jwt.decode(raw_content, public_key, algorithms=[self.ALGORITHM])
         except Exception as e:  # pylint: disable=broad-except
             return False, f"jwt content decode error: {e}"
 
@@ -179,7 +176,11 @@ class AppWhiteListModelBackend(ModelBackend):
             # NOTE: apigw在应用态下不会校验用户名与租户ID是否对应，因此需要通过查询api确认用户属于当前租户
             # 如果确认用户属于当前租户下的虚拟管理用户或从当前租户下查询到了用户，则更新用户租户id为当前租户id
             if settings.ENABLE_MULTI_TENANT_MODE and user.tenant_id != bk_tenant_id:
-                if user.username == get_admin_username(bk_tenant_id) or api.bk_login.batch_query_user_display_info(
+                # 用批量的鉴权专用资源（保持 60s 默认超时）：这里抛异常即认证失败，
+                # 不能与告警文案共用 10s 短超时，否则响应在 10~60s 之间时会改变认证结果。
+                if user.username == get_admin_username(
+                    bk_tenant_id
+                ) or api.bk_login.batch_query_user_display_info_for_auth(
                     bk_usernames=[user.username], bk_tenant_id=bk_tenant_id
                 ):
                     user.tenant_id = bk_tenant_id
@@ -398,7 +399,7 @@ class AuthenticationMiddleware(MiddlewareMixin):
 
         status, status_code, error_type = "error", 503, ""
         try:
-            if not unified:
+            if not unified and not tool.config_only:
                 tool_args = tool.normalize_standalone_args(tool_args)
             if tool.native_permission:
                 data = execute_native_tool(tool, tool_args, request)
@@ -426,6 +427,15 @@ class AuthenticationMiddleware(MiddlewareMixin):
         except Exception as exc:
             # 所有失败都必须带可读原因：校验、权限、平台业务异常透传自身消息，未知异常至少返回类型和 trace_id。
             error_type = type(exc).__name__
+            if not unified and tool.name == "preview_recording_rule":
+                from core.errors.recording_rule import RecordingRulePreviewError
+                from kernel_api.exceptions import api_exception_handler
+
+                if isinstance(exc, RecordingRulePreviewError):
+                    # 预解析业务错误按原接口约定返回 200 和结构化 errors，其余异常沿用 MCP 转换。
+                    response = api_exception_handler(exc, {"request": request})
+                    status_code, status = response.status_code, "invalid_params"
+                    return JsonResponse(response.data, status=status_code)
             status_code, status, message, data = build_mcp_error(
                 exc, get_mcp_trace_id(request), request.META.get("HTTP_X_BKAPI_REQUEST_ID", "")
             )
@@ -465,7 +475,10 @@ class AuthenticationMiddleware(MiddlewareMixin):
         from bkmonitor.iam.action import get_action_by_id
         from bkmonitor.iam.drf import MCPPermission
         from constants.mcp import get_mcp_permission_action_by_server_name
+        from kernel_api.middlewares.mcp_rate_limit import check_mcp_rate_limit
         from kernel_api.unified_mcp.registry import is_unified_diagnostic_route, native_tool_names
+
+        report_metric = getattr(self, "_report_mcp_metric", None)
 
         # 提取MCP服务名称（用于指标上报）
         if not getattr(request, "mcp_usage_event_id", ""):
@@ -520,6 +533,16 @@ class AuthenticationMiddleware(MiddlewareMixin):
             request.openclaw_identity_scoped = True
             request.mcp_permission_action = "identity_scoped"
             request.mcp_permission_source = "identity_scoped"
+            rate_limit_response = check_mcp_rate_limit(
+                request,
+                username=username,
+                tool_name=tool_name,
+                mcp_server_name=mcp_server_name,
+                permission_action="identity_scoped",
+                report_metric=report_metric,
+            )
+            if rate_limit_response is not None:
+                return rate_limit_response
             log_mcp_event(
                 "openclaw_allowed",
                 request,
@@ -581,7 +604,21 @@ class AuthenticationMiddleware(MiddlewareMixin):
 
         if resolved_tool is not None:
             # The middleware resolved this server-owned ToolDefinition after gateway authentication.
-            tool_args = request.GET.dict() if request.method in {"GET", "HEAD"} else mcp_request_data
+            rate_limit_response = check_mcp_rate_limit(
+                request,
+                username=username,
+                tool_name=resolved_tool.name,
+                mcp_server_name=mcp_server_name,
+                permission_action=resolved_tool.iam_action,
+                report_metric=report_metric,
+            )
+            if rate_limit_response is not None:
+                return rate_limit_response
+            tool_args = (
+                resolved_tool.standalone_query_args(request.GET)
+                if request.method in {"GET", "HEAD"}
+                else mcp_request_data
+            )
             return self._handle_native_mcp(request, resolved_tool, tool_args)
 
         if is_unified_execute_tool:
@@ -603,6 +640,16 @@ class AuthenticationMiddleware(MiddlewareMixin):
             except Exception as exc:
                 log_mcp_event("routing_failed", request, level=logging.WARNING, error_type=type(exc).__name__)
                 return JsonResponse({"result": False, "message": "MCP routing is unavailable"}, status=503)
+            rate_limit_response = check_mcp_rate_limit(
+                request,
+                username=username,
+                tool_name=unified_tool.name,
+                mcp_server_name=mcp_server_name,
+                permission_action=unified_tool.iam_action,
+                report_metric=report_metric,
+            )
+            if rate_limit_response is not None:
+                return rate_limit_response
             if unified_tool.permission_exempt:
                 log_mcp_event("tool_exempt", request, tool=nested_tool_name, permission_action="")
                 request.skip_check = True
@@ -630,6 +677,20 @@ class AuthenticationMiddleware(MiddlewareMixin):
             if standalone_tool is not None:
                 permission_action_id = standalone_tool.iam_action
                 permission_action_source = "tool_registry"
+            rate_limit_tool_name = standalone_tool.name if standalone_tool is not None else tool_name
+            rate_limit_action = permission_action_id or (
+                get_mcp_permission_action_by_server_name(mcp_server_name) if mcp_server_name else ""
+            )
+            rate_limit_response = check_mcp_rate_limit(
+                request,
+                username=username,
+                tool_name=rate_limit_tool_name,
+                mcp_server_name=mcp_server_name,
+                permission_action=rate_limit_action,
+                report_metric=report_metric,
+            )
+            if rate_limit_response is not None:
+                return rate_limit_response
 
         if not permission_action_id and mcp_server_name:
             permission_action_id = get_mcp_permission_action_by_server_name(mcp_server_name)
@@ -655,8 +716,8 @@ class AuthenticationMiddleware(MiddlewareMixin):
             tool_args = (
                 mcp_request_data.get("tool_args")
                 if is_unified_execute_tool
-                else request.GET.dict()
-                if request.method == "GET"
+                else native_tool.standalone_query_args(request.GET)
+                if request.method in {"GET", "HEAD"}
                 else mcp_request_data
             )
             return self._handle_native_mcp(request, native_tool, tool_args, unified=is_unified_execute_tool)
@@ -877,13 +938,15 @@ class AuthenticationMiddleware(MiddlewareMixin):
         token_type = record.type
         # grafana、as_code场景权限模式：使用当前租户的管理员用户
         if token_type in ["as_code", "grafana"]:
-            username = get_admin_username(record.bk_tenant_id)
+            username = get_backend_username(bk_tenant_id=record.bk_tenant_id)
             user = auth.authenticate(username=username, bk_tenant_id=record.bk_tenant_id)
             auth.login(request, user)
+            if token_type == "grafana":
+                request.grafana_query_tenant_id = record.bk_tenant_id
             request.skip_check = True
         elif token_type == "entity":
             # 实体关系权限模式：替换请求用户为令牌创建者
-            username = record.create_user or get_admin_username(record.bk_tenant_id)
+            username = record.create_user or get_backend_username(bk_tenant_id=record.bk_tenant_id)
             user = auth.authenticate(username=username, bk_tenant_id=record.bk_tenant_id)
             auth.login(request, user)
             request.token = token
@@ -893,21 +956,162 @@ class AuthenticationMiddleware(MiddlewareMixin):
             request.token = token
         return
 
+    def _handle_ai_whale_mcp_auth(self, request, backend_path: str):
+        """Dedicated fail-closed gateway user authentication gate for Monitor XiaoJing MCP Anywhere.
+
+        Runs before login_exempt, application auth, ApiAuthToken fallback, and OpenClaw routing so
+        requests to `/api/v4/ai_whale_mcp/*` can never downgrade to app-level or admin credentials.
+        """
+        from ai_whale.mcp.contracts import AI_WHALE_MCP_PATH_PREFIX, AI_WHALE_MCP_SERVER_SUFFIX, WHALE_MCP_TOOLS
+        from ai_whale.mcp.errors import whale_error
+        from constants.mcp import extract_mcp_server_suffix
+        from kernel_api.middlewares.mcp_rate_limit import check_ai_whale_mcp_rate_limit
+
+        raw_tail = backend_path[len(AI_WHALE_MCP_PATH_PREFIX) :]
+        tool_name = raw_tail[:-1] if raw_tail.endswith("/") else raw_tail
+        if not tool_name or "/" in tool_name or "." in tool_name or tool_name not in WHALE_MCP_TOOLS:
+            return whale_error(request, 403, "PermissionDenied", "Invalid AI Whale MCP route")
+
+        if request.method != "POST":
+            return whale_error(request, 405, "MethodNotAllowed", "Method Not Allowed")
+
+        if "HTTP_X_ASYNC_TASK" in request.META:
+            return whale_error(request, 403, "PermissionDenied", "Async task header is not permitted for AI Whale MCP")
+
+        if request.GET or request.META.get("QUERY_STRING"):
+            return whale_error(request, 400, "ValidationError", "Query parameters are not allowed; send a JSON body")
+
+        content_type = (request.content_type or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            return whale_error(request, 415, "UnsupportedMediaType", "Content-Type must be application/json")
+
+        if not self.use_apigw_auth(request):
+            log_mcp_event("gateway_auth_denied", request, level=logging.WARNING, reason="missing_apigw_jwt")
+            return whale_error(request, 403, "PermissionDenied", "AI Whale MCP requires an authenticated gateway user")
+
+        request.jwt = BkJWTClient(request, self.get_apigw_public_keys())
+        jwt_ok, _ = request.jwt.validate()
+        if not jwt_ok:
+            log_mcp_event("gateway_auth_denied", request, level=logging.WARNING, reason="invalid_jwt")
+            return whale_error(request, 403, "PermissionDenied", "Invalid gateway JWT")
+
+        jwt_user = request.jwt.user if isinstance(getattr(request.jwt, "user", None), dict) else {}
+        jwt_app = request.jwt.app if isinstance(getattr(request.jwt, "app", None), dict) else {}
+        username = jwt_user.get("username")
+        if jwt_user.get("verified") is not True or not isinstance(username, str) or not username.strip():
+            log_mcp_event("gateway_auth_denied", request, level=logging.WARNING, reason="unverified_user")
+            return whale_error(request, 403, "PermissionDenied", "AI Whale MCP requires a verified gateway user")
+
+        username = username.strip()
+        mcp_server_name = request.META.get("HTTP_X_BKAPI_MCP_SERVER_NAME", "")
+        if extract_mcp_server_suffix(mcp_server_name) != AI_WHALE_MCP_SERVER_SUFFIX:
+            log_mcp_event(
+                "gateway_auth_denied",
+                request,
+                level=logging.WARNING,
+                reason="unexpected_mcp_server",
+                mcp_server=mcp_server_name,
+            )
+            return whale_error(request, 403, "PermissionDenied", "Unexpected MCP server for AI Whale endpoint")
+
+        bk_tenant_id = DEFAULT_TENANT_ID
+        if settings.ENABLE_MULTI_TENANT_MODE:
+            # Never call the auto-provisioning backend with an unsigned tenant supplied by the caller.
+            header = str(request.META.get("HTTP_X_BK_TENANT_ID") or "").strip()
+            claims = [jwt_user.get(key) for key in ("tenant_id", "bk_tenant_id") if jwt_user.get(key) not in (None, "")]
+            if not header or any(not isinstance(value, str) or value != header for value in claims):
+                return whale_error(request, 403, "PermissionDenied", "Missing or inconsistent tenant")
+            if claims:
+                bk_tenant_id = claims[0]
+            else:
+                try:
+                    bk_tenant_id = User.objects.filter(username=username).values_list("tenant_id", flat=True).first()
+                except Exception:
+                    return whale_error(request, 503, "AuthenticationUnavailable", "Unable to verify tenant")
+                if not bk_tenant_id or bk_tenant_id != header:
+                    return whale_error(request, 403, "PermissionDenied", "Unverified gateway tenant")
+        user = auth.authenticate(username=username, bk_tenant_id=bk_tenant_id)
+        if (
+            not user
+            or getattr(user, "is_authenticated", False) is not True
+            or getattr(user, "username", None) != username
+        ):
+            return whale_error(request, 403, "PermissionDenied", "Failed to authenticate gateway user")
+        if settings.ENABLE_MULTI_TENANT_MODE and getattr(user, "tenant_id", None) != bk_tenant_id:
+            log_mcp_event("gateway_auth_denied", request, level=logging.WARNING, reason="tenant_mismatch")
+            return whale_error(
+                request, 403, "PermissionDenied", "Authenticated user tenant does not match gateway tenant"
+            )
+
+        request.user = user
+        request.skip_check = False
+        request.biz_id = None
+
+        app_code = str(jwt_app.get("app_code") or "")
+        request.mcp_usage_event_id = secrets.token_hex(16)
+        request.mcp_usage_started_at = time.monotonic()
+        request.mcp_usage_username = username
+        request.mcp_usage_app_code = app_code
+        request.mcp_usage_entry_point = "ai_whale_mcp"
+        request.mcp_usage_operation = tool_name
+        request.mcp_usage_tool = tool_name
+        request.mcp_usage_target_tool = ""
+        request.mcp_permission_action = "view_business_v2"
+        request.mcp_permission_source = "identity_scoped"
+
+        log_mcp_event(
+            "request_received",
+            request,
+            app_code=app_code,
+            username=username,
+            tenant_id=bk_tenant_id,
+            mcp_server=mcp_server_name,
+            gateway_source=request.META.get("HTTP_X_BKAPI_FROM", ""),
+            request_event_id=request.mcp_usage_event_id,
+            tool=tool_name,
+        )
+
+        return check_ai_whale_mcp_rate_limit(
+            request,
+            username=username,
+            tool_name=tool_name,
+            mcp_server_name=mcp_server_name,
+            report_metric=self._report_mcp_metric,
+        )
+
     def process_view(self, request, view, *args, **kwargs):
-        from kernel_api.mcp_read_routes import MCP_READ_PREFIX, is_application_read_route
+        from kernel_api.mcp_read_routes import MCP_READ_PREFIX, is_application_read_route, is_user_gateway_route
 
         # Django resolves path_info after stripping SCRIPT_NAME on mounted deployments.
         backend_path = getattr(request, "path_info", request.path)
+        if backend_path.startswith("/api/v4/ai_whale_mcp/"):
+            return self._handle_ai_whale_mcp_auth(request, backend_path)
+
+        from kernel_api.unified_mcp.config import resolve_config_tool
+
+        # Match the registered backend path before login exemptions or alternate auth flows.
+        try:
+            config = resolve_config_tool(backend_path)
+        except Exception as exc:
+            log_mcp_event("routing_failed", request, level=logging.WARNING, error_type=type(exc).__name__)
+            return JsonResponse({"result": False, "message": "MCP routing is unavailable"}, status=503)
+        is_config = config is not None
+        if is_config and request.method != "POST":
+            return HttpResponseForbidden("Configuration operations require POST")
         is_application = is_application_read_route(request.method, backend_path)
         is_mcp_read = backend_path.startswith(MCP_READ_PREFIX)
-        if is_application and not self.use_apigw_auth(request):
+        is_user_gateway = is_user_gateway_route(backend_path)
+        use_apigw_auth = self.use_apigw_auth(request)
+        if is_application and not use_apigw_auth:
             return HttpResponseForbidden("Application read APIs require an authenticated gateway application")
+        if (is_user_gateway or is_config) and not use_apigw_auth:
+            return HttpResponseForbidden("User gateway APIs require an authenticated gateway user")
 
         # 登录豁免
-        if not is_application and not is_mcp_read and getattr(view, "login_exempt", False):
+        if not (is_application or is_mcp_read or is_user_gateway or is_config) and getattr(view, "login_exempt", False):
             return None
 
-        if self.use_apigw_auth(request):
+        if use_apigw_auth:
             request.jwt = BkJWTClient(request, self.get_apigw_public_keys())
             result, error_message = request.jwt.validate()
             if not result:
@@ -915,7 +1119,10 @@ class AuthenticationMiddleware(MiddlewareMixin):
                     log_mcp_event("gateway_auth_denied", request, level=logging.WARNING, reason="invalid_jwt")
                 return HttpResponseForbidden(error_message)
 
-            if not is_application and ("app_code" not in request.jwt.app or "username" not in request.jwt.user):
+            if is_user_gateway or is_config:
+                if "username" not in request.jwt.user:
+                    return HttpResponseForbidden("Gateway user claims are incomplete")
+            elif not is_application and ("app_code" not in request.jwt.app or "username" not in request.jwt.user):
                 return HttpResponseForbidden("Gateway identity claims are incomplete")
             app_code = request.jwt.app.get("app_code")
             username = request.jwt.user.get("username")
@@ -939,13 +1146,31 @@ class AuthenticationMiddleware(MiddlewareMixin):
             username = request.META.get("HTTP_BK_USERNAME")
             bk_tenant_id = DEFAULT_TENANT_ID
 
+        if is_user_gateway:
+            jwt_client = getattr(request, "jwt", None)
+            if not (getattr(jwt_client, "is_valid", False) and jwt_client.user.get("verified") is True and username):
+                return HttpResponseForbidden("User gateway APIs require a verified gateway user")
+            request.user = auth.authenticate(username=username, bk_tenant_id=bk_tenant_id)
+            user = request.user
+            if not user or not getattr(user, "is_authenticated", False):
+                return HttpResponseForbidden("Failed to authenticate gateway user")
+            if settings.ENABLE_MULTI_TENANT_MODE and user.tenant_id != bk_tenant_id:
+                logger.error(f"user({user.username}) tenant_id is {user.tenant_id} not match {bk_tenant_id}")
+                return HttpResponseForbidden(
+                    f"user({user.username}) tenant_id is {user.tenant_id} not match {bk_tenant_id}"
+                )
+            # 网关已验证个人用户身份（含个人 access_token 透传的 Bearer Header），
+            # 禁止落入 ApiAuthToken 或应用态放行，交由用户态 Resource 执行业务 IAM 校验。
+            request.skip_check = False
+            return None
+
         # Resolve standalone read-only tools independently of transport markers/app identity.
         # Registry/configuration errors fail closed instead of silently using the ordinary API path.
         from kernel_api.unified_mcp.registry import is_unified_diagnostic_route, resolve_readonly_tool
 
         is_diagnostic = is_unified_diagnostic_route(request.method, request.path)
         try:
-            resolved_tool = None if is_application else resolve_readonly_tool(request.method, backend_path)
+            resolved_tool = config or (None if is_application else resolve_readonly_tool(request.method, backend_path))
         except Exception as exc:
             log_mcp_event("routing_failed", request, level=logging.WARNING, error_type=type(exc).__name__)
             return JsonResponse({"result": False, "message": "MCP routing is unavailable"}, status=503)
@@ -954,7 +1179,7 @@ class AuthenticationMiddleware(MiddlewareMixin):
         if resolved_tool is not None or is_diagnostic:
             jwt_client = getattr(request, "jwt", None)
             if not (getattr(jwt_client, "is_valid", False) and jwt_client.user.get("verified") is True and username):
-                return HttpResponseForbidden("Read-only tools require a verified gateway user")
+                return HttpResponseForbidden("Monitor tools require a verified gateway user")
 
         # MCP权限校验（在用户认证完成后）
         if resolved_tool is not None or is_diagnostic or self.use_mcp_auth(request, app_code):
@@ -985,11 +1210,17 @@ class AuthenticationMiddleware(MiddlewareMixin):
         if "/grafana/" in request.path and not app_code:
             bk_tenant_id = request.META.get("HTTP_X_BK_TENANT_ID") or DEFAULT_TENANT_ID
             request.user = auth.authenticate(username="admin", bk_tenant_id=bk_tenant_id)
+            request.grafana_query_tenant_id = bk_tenant_id
             return
+
+        if not use_apigw_auth and not app_code:
+            return HttpResponseForbidden()
 
         # 校验app_code权限范围
         if not app_code or is_match_api_token(request, bk_tenant_id, app_code):
-            if not username or username == "admin":
+            if app_code and not username:
+                username = get_backend_username(bk_tenant_id=bk_tenant_id)
+            elif not username or username == "admin":
                 username = get_admin_username(bk_tenant_id)
             request.user = auth.authenticate(username=username, bk_tenant_id=bk_tenant_id)
             user = request.user

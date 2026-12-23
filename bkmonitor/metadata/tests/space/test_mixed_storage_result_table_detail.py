@@ -455,7 +455,7 @@ def test_virtual_result_table_uses_origin_storage_history():
 
 @pytest.mark.django_db(databases="__all__")
 @override_settings(ENABLE_MULTI_TENANT_MODE=True)
-def test_virtual_result_table_missing_metadata_falls_back_to_origin():
+def test_virtual_result_table_inherits_data_label_and_alias_but_not_labels():
     entity_table_id = "2_bklog.entity_fallback"
     virtual_table_id = "2_bklog.virtual_fallback"
     _create_cluster(
@@ -505,7 +505,7 @@ def test_virtual_result_table_missing_metadata_falls_back_to_origin():
 
     assert detail["db"] == "virtual_fallback_index"
     assert detail["data_label"] == "entity-label"
-    assert detail["labels"] == {"scene": "entity-log"}
+    assert detail["labels"] == {}
     assert detail["field_alias"] == {"message": "origin.message"}
 
 
@@ -1055,7 +1055,8 @@ def test_batch_mixed_storage_detail_queries_do_not_grow_per_table():
 
 @pytest.mark.django_db(databases="__all__")
 @override_settings(ENABLE_MULTI_TENANT_MODE=True)
-def test_influx_metric_payload_keeps_existing_shape():
+@pytest.mark.parametrize("with_rollup", [False, True])
+def test_influx_metric_payload_keeps_existing_shape(with_rollup):
     table_id = "2_bkmonitor.influx_metric"
     proxy_storage_id = 198501
     _create_result_table(
@@ -1089,9 +1090,13 @@ def test_influx_metric_payload_keeps_existing_shape():
         is_config_by_user=False,
     )
 
+    rules = [{"target_table_id": "summary.minute", "metrics": ["requests"], "exclude_dimensions": ["host"]}]
+    if with_rollup:
+        models.ResultTableOption.create_option(table_id, "metric_rollup_query", rules, "tester", TENANT_ID)
     detail = _push_and_get_detail(bk_tenant_id=TENANT_ID, table_id=table_id)
 
     assert detail == {
+        **({"options": {"metric_rollup_query": rules}} if with_rollup else {}),
         "storage_id": 198502,
         "storage_name": "",
         "cluster_name": "influx-proxy",
@@ -1360,7 +1365,7 @@ def test_log_route_redis_write_error_keeps_post_process_tolerance():
 
 
 @pytest.mark.django_db(databases="__all__")
-@override_settings(ENABLE_MULTI_TENANT_MODE=True)
+@override_settings(ENABLE_MULTI_TENANT_MODE=True, ENABLE_BMW_ROUTE_REFRESH=True)
 @pytest.mark.parametrize("table_id_list", [None, []])
 def test_none_and_empty_table_id_list_keep_tenant_full_refresh_compatibility(table_id_list):
     _create_cluster(
@@ -1498,19 +1503,12 @@ def test_es_route_omits_new_fields_even_when_snapshot_has_values():
         assert "physical_tables" not in value
         assert "bkbase_table_id" not in value
 
-    # 当前为 ES 时，混合历史中的 Doris 段仍按自身类型追加字段。
+    # 当前为 ES 且没有 DorisStorage 时，仍可使用历史 Doris 段的快照。
     _create_cluster(
         bk_tenant_id=TENANT_ID,
         cluster_id=DORIS_CLUSTER_ID,
         cluster_type=models.ClusterInfo.TYPE_DORIS,
         cluster_name="doris-history",
-    )
-    _create_doris_storage(
-        bk_tenant_id=TENANT_ID,
-        table_id=table_id,
-        cluster_id=DORIS_CLUSTER_ID,
-        bkbase_table_id="doris_rt",
-        index_set="",
     )
     models.StorageClusterRecord.objects.create(
         bk_tenant_id=TENANT_ID,
@@ -1523,6 +1521,7 @@ def test_es_route_omits_new_fields_even_when_snapshot_has_values():
     )
     detail = _push_and_get_detail(bk_tenant_id=TENANT_ID, table_id=table_id)
     doris_history, es_history = detail["storage_cluster_records"]
+    assert doris_history["db"] == "old_doris_rt"
     assert doris_history["bkbase_table_id"] == "old_doris_rt"
     assert doris_history["physical_tables"] == {"main": "db.old_doris_*"}
     for value in (detail, es_history):

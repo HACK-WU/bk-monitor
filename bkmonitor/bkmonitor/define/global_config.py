@@ -17,7 +17,25 @@ from rest_framework import serializers as slz
 
 ADVANCED_OPTIONS = OrderedDict(
     [
+        (
+            "ADMIN_UNIFY_QUERY_TARGETS",
+            slz.DictField(label="Admin 原生统一查询实例", default=settings.ADMIN_UNIFY_QUERY_TARGETS),
+        ),
         ("UNIFY_QUERY_ROUTING_RULES", slz.ListField(label="统一查询路由规则", default=[])),
+        (
+            "UNIFY_QUERY_MAX_TARGET_INSTANCES",
+            slz.IntegerField(
+                label="统一查询目标展开最大实例数上限（默认0表示不限制）",
+                default=getattr(settings, "UNIFY_QUERY_MAX_TARGET_INSTANCES", 0),
+                min_value=0,
+            ),
+        ),
+        (
+            "ENABLE_BMW_ROUTE_REFRESH",
+            slz.BooleanField(
+                label="通过 bk-monitor-worker 定向刷新 metadata 查询路由", default=settings.ENABLE_BMW_ROUTE_REFRESH
+            ),
+        ),
         (
             "ALARM_BACKEND_CLUSTER_ROUTING_RULES",
             slz.ListField(
@@ -200,6 +218,24 @@ ADVANCED_OPTIONS = OrderedDict(
             slz.IntegerField(label="MCP最大JSON响应体大小（字节）", default=5 * 1024 * 1024, min_value=1),
         ),
         (
+            "MCP_RATE_LIMIT_CONFIG",
+            slz.DictField(
+                label="MCP入口限频配置（默认关闭，按用户+工具维度动态控制）",
+                default={
+                    "enabled": False,
+                    "dry_run": False,
+                    "window_seconds": 60,
+                    "default_tool_limit": 0,
+                    "user_limit": 0,
+                    "tool_limits": {},
+                    "user_overrides": {},
+                    "blocked_users": [],
+                    "whitelist_users": [],
+                    "exempt_tools": [],
+                },
+            ),
+        ),
+        (
             "APM_PROFILING_MCP_MAX_TIME_SPAN_SECONDS",
             slz.IntegerField(label="APM Profiling MCP 查询跨度限制(秒)", default=30 * 60),
         ),
@@ -248,6 +284,23 @@ ADVANCED_OPTIONS = OrderedDict(
             slz.BooleanField(label="APM应用操作BkdataFlow的尾部采样 Flow 时是否需要创建临时中转节点", default=False),
         ),
         ("APM_APP_BKDATA_TAIL_SAMPLING_PROJECT_ID", slz.IntegerField(label="APM尾部采样项目id", default=0)),
+        # 用 getattr 取默认值：精简 settings（如离线单测）下导入本模块时不因缺少配置而失败。
+        # 尾部采样是否走 V4 的开关 ENABLE_APM_TRACE_TAIL_SAMPLING_V4 是环境变量，不在全局配置中。
+        (
+            "APM_TRACE_TAIL_SAMPLING_V4_RESOURCES",
+            slz.DictField(
+                label="APM Trace V4 尾部采样 BKBase 资源"
+                "（kafka_channel：前置 KafkaChannel，tenant/namespace/name；stream_cluster：Flink 计算集群）",
+                default=getattr(
+                    settings,
+                    "APM_TRACE_TAIL_SAMPLING_V4_RESOURCES",
+                    {
+                        "kafka_channel": "default/bkbase/bkmonitor-bkbase-inner",
+                        "stream_cluster": "StreamCluster/bkmonitor/stream-bkmonitor-cluster",
+                    },
+                ),
+            ),
+        ),
         ("APM_APP_BKDATA_VIRTUAL_METRIC_PROJECT_ID", slz.IntegerField(label="APM虚拟指标项目id", default=0)),
         ("APM_APP_BKDATA_VIRTUAL_METRIC_STORAGE_EXPIRE", slz.IntegerField(label="APM虚拟指标存储过期时间", default=30)),
         ("APM_APP_BKDATA_VIRTUAL_METRIC_STORAGE", slz.CharField(label="APM虚拟指标存储集群", default="")),
@@ -413,6 +466,7 @@ ADVANCED_OPTIONS = OrderedDict(
             "SYNC_BKBASE_META_BLACK_BIZ_ID_LIST",
             slz.ListField(label="同步计算平台RT元信息时的黑名单业务ID列表", default=[]),
         ),
+        ("ENABLE_BKBASE_RESULT_TABLE_V4", slz.BooleanField(label="使用 BKBase v4 查询结果表列表及详情", default=False)),
         ("ENABLE_SYNC_BKBASE_META_TASK", slz.BooleanField(label="是否开启计算平台RT元信息同步任务", default=False)),
         (
             "SYNC_BKBASE_META_SUPPORTED_STORAGE_TYPES",
@@ -431,6 +485,10 @@ ADVANCED_OPTIONS = OrderedDict(
             slz.JSONField(
                 label="BCS 数据合流配置", default={"is_enabled": False, "k8s_metric_rt": "", "custom_metric_rt": ""}
             ),
+        ),
+        (
+            "BCS_RULE_PATH_MIGRATIONS",
+            slz.DictField(label="BCS 全量导入规则改名（旧相对路径到新相对路径）", default={}),
         ),
         ("SINGLE_VM_SPACE_ID_LIST", slz.ListField(label="使用独立VM集群的空间ID列表", default=[])),
         (
@@ -470,6 +528,14 @@ ADVANCED_OPTIONS = OrderedDict(
         (
             "ACCESS_DATA_BATCH_PROCESS_THRESHOLD",
             slz.IntegerField(label="access数据批量处理触发阈值(0为不触发)", default=0),
+        ),
+        (
+            "ACD_SINGLE_TIMESTAMP_STRATEGY_IDS",
+            slz.ListField(
+                label="按单时间点送检的离群检测策略（仅独立采集组）",
+                default=[],
+                max_length=8,
+            ),
         ),
         ("ACCESS_DATA_BATCH_PROCESS_SIZE", slz.IntegerField(label="access数据批量处理单次处理量", default=50000)),
         ("BASE64_ENCODE_TRIGGER_CHARS", slz.ListField(label="需要base64编码的特殊字符", default=[])),
@@ -527,8 +593,10 @@ ADVANCED_OPTIONS = OrderedDict(
         ("HOME_PAGE_ALARM_GRAPH_LIMIT", slz.IntegerField(label="首页告警图图表数量限制", default=10)),
         ("INITIALIZED_TENANT_LIST", slz.ListField(label="已经初始化的租户列表", default=["system"])),
         # RUM 配置
-        ("RUM_ENABLED", slz.BooleanField(label="RUM总开关", default=False)),
-        ("RUM_ACCESS_URL", slz.CharField(label="RUM接收端URL", default="", allow_blank=True)),
+        (
+            "RUM_REPORT_ENDPOINTS",
+            slz.JSONField(label=_("RUM 浏览器上报地址列表（endpoint 为根地址，alias 为别名，首项优先）"), default=[]),
+        ),
         ("RUM_KAFKA_CLUSTER_ID", slz.IntegerField(label="RUM默认Kafka集群ID", default=None, allow_null=True)),
         ("RUM_ELASTICSEARCH_CLUSTER_ID", slz.IntegerField(label="RUM默认ES集群ID", default=None, allow_null=True)),
         ("RUM_APP_DEFAULT_ES_STORAGE_CLUSTER", slz.IntegerField(label="RUM应用默认集群ID", default=-1)),
@@ -726,7 +794,10 @@ STANDARD_CONFIGS = OrderedDict(
         ("APM_PROFILING_ENABLED", slz.BooleanField(label=_("APM Profiling 开启功能"), default=False)),
         ("APM_EBPF_ENABLED", slz.BooleanField(label=_("APM 前端是否开启EBPF功能"), default=False)),
         ("APM_TRPC_ENABLED", slz.BooleanField(label=_("APM 是否针对TRPC有特殊配置"), default=False)),
-        ("APM_TRPC_APPS", slz.DictField(label=_("APM TRPC 应用标记"), default={})),
+        (
+            "APM_TRPC_APPS",
+            slz.DictField(label=_("APM TRPC 应用标记（应用列表包含 * 时表示整业务）"), default={}),
+        ),
         ("APM_APP_STORAGE_ROUTES", slz.ListField(label=_("APM 应用存储路由"), default=[])),
         (
             "APM_RESOURCE_FILTER_METRICS_ENABLED_APPS",
@@ -895,12 +966,12 @@ STANDARD_CONFIGS = OrderedDict(
             ),
         ),
         # RUM
-        ("RUM_ACCESS_URL", slz.CharField(label=_("RUM接入链接"), default="", allow_blank=True)),
-        ("RUM_FUNC_INTRODUCTION_URL", slz.CharField(label=_("RUM产品白皮书"), default="", allow_blank=True)),
+        (
+            "RUM_GUIDE_URLS",
+            slz.DictField(label=_("RUM 文档链接"), default={"access_url": "", "func_introduction": ""}),
+        ),
         # RUM新版灰度配置
         ("RUM_BIZ_LIST", slz.ListField(label=_("RUM 新版灰度配置"), default=[])),
-        # Profiling 主动采集灰度配置
-        ("ACTIVE_PROFILING_BIZ_LIST", slz.ListField(label=_("Profiling 主动采集灰度配置"), default=[])),
         # Profiling 主动采集下发的 bkmonitorbeat 插件版本
         ("ACTIVE_PROFILING_PLUGIN_VERSION", slz.CharField(label=_("Profiling 主动采集插件版本"), default="latest")),
         # LLM 观测灰度业务列表

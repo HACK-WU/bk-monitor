@@ -30,7 +30,6 @@ import dayjs from 'dayjs';
 
 import { formatUnitValue } from '../../utils';
 import { ORIGIN_NESTED_KEYS, VITAL_METRIC_META } from '../constants';
-import { formatDuration } from '@/components/trace-view/utils/date';
 
 import type { IRumField } from '../../typings';
 import type { IRumOriginBlockVM, IRumOriginRowVM } from '../typings';
@@ -47,7 +46,7 @@ const SUMMARY_ITEM_LIMIT = 8;
 /**
  * @description 原始数据面板：把 origin_data 拆成 Span / Attributes / Resource / Links / Events 五个折叠块
  *
- * Links 按 trace_id 分组，Events 按事件名分组（SENT / RECEIVED 等），Events 支持在块内按键或值搜索过滤。
+ * Links 按 trace_id 分组，Events 按事件名分组（SENT / RECEIVED 等），Attributes 与 Events 支持在块内按键或值搜索过滤。
  * @param originData 当前 span 的原始数据
  * @param fields 视图配置里的全量字段，originKey 命中字段 name 时按元信息格式化展示值
  */
@@ -55,8 +54,8 @@ export function useOriginData(
   originData: MaybeRef<Record<string, any> | undefined>,
   fields: MaybeRef<IRumField[]> = []
 ) {
-  /** Events 块内的搜索关键字 */
-  const eventKeyword = shallowRef('');
+  /** 各折叠块独立的搜索关键字，按 block.key 索引 */
+  const keywords = shallowRef<Record<string, string>>({});
 
   const blocks = computed<IRumOriginBlockVM[]>(() => {
     const data = unref(originData);
@@ -82,18 +81,40 @@ export function useOriginData(
       const unit = VITAL_METRIC_META[vitalMetric]?.unit ?? 'ms';
       /** cls 等无量纲指标不拼单位；其余指标原始值以毫秒存储 */
       if (!unit || valueType !== 'number' || !Number.isFinite(Number(value))) return value;
-      return formatDuration(Number(value), '', 2, 'ms');
+      return formatUnitValue(value, 'ms');
     };
 
-    /** Span 块：顶层标量字段，嵌套字段各自有独立块 */
+    /** Span 块：保留顶层字段，并将 status 子字段铺平成同级行 */
     const spanRows = Object.entries(data)
       .filter(([key]) => !ORIGIN_NESTED_KEYS.has(key))
-      .map(([key, value]) => toRow(key, value, '', resolveOriginDisplay));
+      .flatMap(([key, value]) => {
+        if (key === 'status' && value && typeof value === 'object' && !Array.isArray(value)) {
+          return Object.entries(value).map(([fieldName, fieldValue]) =>
+            toRow(`${key}.${fieldName}`, fieldValue, '', resolveOriginDisplay)
+          );
+        }
+        return [toRow(key, value, '', resolveOriginDisplay)];
+      });
     const attributeRows = toRows(data.attributes, 'attributes', resolveOriginDisplay);
     const resourceRows = toRows(data.resource, 'resource', resolveOriginDisplay);
 
-    /** 块内搜索关键字，只作用于 Events（Links 未开启 searchable） */
-    const keyword = eventKeyword.value.trim().toLowerCase();
+    /** 块内搜索关键字：所有折叠块统一按 Key（含中文别名）/ Value / 展示值过滤 */
+    const keywordOf = (blockKey: string) => (keywords.value[blockKey] ?? '').trim().toLowerCase();
+    const matchRow = (row: IRumOriginRowVM, keyword: string) => {
+      if (!keyword) return true;
+      const alias = getField(row.originKey)?.alias ?? '';
+      return [row.key, alias, row.value, row.displayValue].some(text =>
+        String(text).toLowerCase().includes(keyword)
+      );
+    };
+    const filterRows = (rows: IRumOriginRowVM[], keyword: string) =>
+      keyword ? rows.filter(row => matchRow(row, keyword)) : rows;
+    const filterGroups = (groups: Array<{ name: string; rows: IRumOriginRowVM[] }>, keyword: string) =>
+      keyword
+        ? groups
+            .map(group => ({ ...group, rows: group.rows.filter(row => matchRow(row, keyword)) }))
+            .filter(group => group.rows.length > 0)
+        : groups;
     /** Links 块：按链路分组，组名为 trace_id，组内为顶层字段 + attributes */
     const linkGroups = ((data.links || []) as Array<Record<string, any>>).map((link, index) => ({
       name: String(link.trace_id || `link_${index + 1}`),
@@ -104,34 +125,55 @@ export function useOriginData(
         ...toRows(link.attributes, 'links.attributes', resolveOriginDisplay),
       ],
     }));
-    /** Events 块：按事件名分组，组内为 timestamp + attributes；有关键字时只保留键或值命中的行 */
-    const eventGroups = ((data.events || []) as Array<Record<string, any>>).map((event, index) => {
-      const rows = [
+    /** Events 块：按事件名分组，组内为 timestamp + attributes */
+    const eventGroups = ((data.events || []) as Array<Record<string, any>>).map((event, index) => ({
+      name: String(event.name ?? `event_${index}`),
+      rows: [
         ...(event.timestamp === undefined ? [] : [toRow('timestamp', event.timestamp, 'events', resolveOriginDisplay)]),
         ...toRows(event.attributes, 'events.attributes', resolveOriginDisplay),
-      ];
-      return {
-        name: String(event.name ?? `event_${index}`),
-        rows: keyword
-          ? rows.filter(row => row.key.toLowerCase().includes(keyword) || row.value.toLowerCase().includes(keyword))
-          : rows,
-      };
-    });
+      ],
+    }));
+
+    const visibleSpanRows = filterRows(spanRows, keywordOf('span'));
+    const visibleAttributeRows = filterRows(attributeRows, keywordOf('attributes'));
+    const visibleResourceRows = filterRows(resourceRows, keywordOf('resource'));
+    const visibleLinkGroups = filterGroups(linkGroups, keywordOf('links'));
+    const visibleEventGroups = filterGroups(eventGroups, keywordOf('events'));
 
     const result: IRumOriginBlockVM[] = [];
-    if (spanRows.length) result.push({ key: 'span', title: 'Span', rows: spanRows, summary: toSummary(spanRows) });
+    if (spanRows.length) {
+      result.push({
+        key: 'span',
+        title: 'Span',
+        rows: visibleSpanRows,
+        searchable: true,
+        summary: toSummary(spanRows),
+      });
+    }
     if (attributeRows.length) {
-      result.push({ key: 'attributes', title: 'Attributes', rows: attributeRows, summary: toSummary(attributeRows) });
+      result.push({
+        key: 'attributes',
+        title: 'Attributes',
+        rows: visibleAttributeRows,
+        searchable: true,
+        summary: toSummary(visibleAttributeRows),
+      });
     }
     if (resourceRows.length) {
-      result.push({ key: 'resource', title: 'Resource', rows: resourceRows, summary: toSummary(resourceRows) });
+      result.push({
+        key: 'resource',
+        title: 'Resource',
+        rows: visibleResourceRows,
+        searchable: true,
+        summary: toSummary(resourceRows),
+      });
     }
-    /** Links 块：不含搜索框，与 Events 共用分组渲染，靠 searchable 区分 */
     if (linkGroups.length) {
       result.push({
         key: 'links',
         title: `Links (${linkGroups.length})`,
-        groups: linkGroups,
+        groups: visibleLinkGroups,
+        searchable: true,
         summary: toSummary(linkGroups.flatMap(group => group.rows)),
       });
     }
@@ -139,16 +181,33 @@ export function useOriginData(
       result.push({
         key: 'events',
         title: `Events (${eventGroups.length})`,
-        groups: eventGroups,
+        groups: visibleEventGroups,
         searchable: true,
         summary: toSummary(eventGroups.flatMap(group => group.rows)),
       });
     }
 
-    return result;
+    /**
+     * 补充中文别名与通用解释：按 originKey 命中视图配置字段，
+     * 别名与字段名相同时不重复展示，未配置 hover 时 Key 保持普通文本。
+     */
+    const enrichRow = (row: IRumOriginRowVM): IRumOriginRowVM => {
+      const field = getField(row.originKey);
+      if (!field) return row;
+      return {
+        ...row,
+        alias: field.alias && field.alias !== row.key ? field.alias : undefined,
+        hover: field.hover,
+      };
+    };
+    return result.map(block => ({
+      ...block,
+      rows: block.rows?.map(enrichRow),
+      groups: block.groups?.map(group => ({ ...group, rows: group.rows.map(enrichRow) })),
+    }));
   });
 
-  return { blocks, eventKeyword };
+  return { blocks, keywords };
 }
 
 /**

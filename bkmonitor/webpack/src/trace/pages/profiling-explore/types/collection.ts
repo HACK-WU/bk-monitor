@@ -24,7 +24,7 @@
  * IN THE SOFTWARE.
  */
 
-import type { CollectionMethodEnum, ShortcutCronEnum } from '../utils/collection';
+import type { ProcessSelectorDisplayKindEnum, ShortcutCronEnum } from '../utils/collection';
 import type { CollectionHistoryFilters, CollectionResultSelection } from './collection-history';
 import type { CollectionResultsState } from './collection-results';
 import type { TableProps } from '@blueking/tdesign-ui';
@@ -37,7 +37,7 @@ export interface CollectionDraft {
   endAt: null | number;
   executeAt: null | number;
   hosts: CollectionHost[];
-  method: CollectionMethod;
+  method: string;
   name: string;
   process: ProcessDraft;
   processMode: ProcessMode;
@@ -75,8 +75,8 @@ export interface CollectionHost {
   os_type?: string;
 }
 export interface CollectionMeta {
-  collection_methods: CollectionMethod[];
-  collection_types_by_method: Record<CollectionMethod, CollectionType[]>;
+  collection_methods: string[];
+  collection_types_by_method: Record<string, CollectionType[]>;
   collector_config: Record<CollectionType, CollectorConfig>;
   enabled: boolean;
   execution_status_filters?: string[];
@@ -86,17 +86,18 @@ export interface CollectionMeta {
   schedule_types: ScheduleType[];
   stack_unwinds: string[];
 }
-export type CollectionMethod = GetEnumTypeTool<typeof CollectionMethodEnum>;
 
 export interface CollectionPayload {
   bk_biz_id: number;
-  collection_method: CollectionMethod;
+  collection_method: string;
   collection_type: CollectionType;
   collector_config: CollectorConfig;
   name: string;
   process_selector?: ProcessSelector;
   resource_guard_config: ResourceGuardConfig;
   schedule: CollectionSchedule;
+  // 立即执行关联的计划 ID；新建、编辑计划时不传
+  source_task_id?: number;
   target_config: CollectionTarget;
 }
 
@@ -160,6 +161,23 @@ export interface HostPid {
   pid: number;
 }
 
+/** 版本校验不通过的主机分组：一个插件及其版本不满足的主机，供告警提示展示 */
+export interface InvalidHostGroup {
+  /** 该插件下版本不满足的主机 IP */
+  hosts: string[];
+  /** 插件名 */
+  name: string;
+  /** 该插件的最低版本要求 */
+  version: string;
+}
+
+/** 插件版本校验结果，invalid_host 按插件名分组，元素为 [ip, 云区域 ID]，与采集配置的校验接口一致 */
+export interface PluginVersionCheckResult {
+  invalid_host: Record<string, Array<[string, number]>>;
+  plugin_version: Record<string, string>;
+  result: boolean;
+}
+
 export type PreviewSelector =
   | { config: { exclude_pattern: string; match_pattern: string }; type: 'command' }
   | { config: { pid_path: string }; type: 'pid_file' }
@@ -203,6 +221,20 @@ export type ProcessSelector =
     }
   | { config: { pid_path: string }; type: 'pid_file' }
   | { config: { pids: string }; type: 'pid' };
+
+/** 进程选择配置的展示模型，仅承载结构数据，文案由组件按 kind 组装 */
+export type ProcessSelectorDisplay =
+  | { excludePattern: string; kind: typeof ProcessSelectorDisplayKindEnum.COMMAND; matchPattern: string }
+  | { groups: ProcessSelectorHostGroup[]; kind: typeof ProcessSelectorDisplayKindEnum.HOSTS }
+  | { kind: typeof ProcessSelectorDisplayKindEnum.EMPTY }
+  | { kind: typeof ProcessSelectorDisplayKindEnum.PID; pids: string }
+  | { kind: typeof ProcessSelectorDisplayKindEnum.PID_FILE; pidPath: string };
+
+export interface ProcessSelectorHostGroup {
+  hostId: number;
+  ip?: string;
+  pids: number[];
+}
 
 export interface ResourceGuardConfig {
   auto_stop_on_resource_pressure: boolean;

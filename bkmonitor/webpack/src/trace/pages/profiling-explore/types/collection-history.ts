@@ -23,7 +23,7 @@
  * CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
-import type { CollectionMethod, CollectionPayload, CollectionType, ScheduleType } from './collection';
+import type { CollectionPayload, CollectionType, ScheduleType } from './collection';
 
 export interface CollectionCandidate {
   alias: string;
@@ -33,8 +33,15 @@ export interface CollectionCandidate {
 
 export type CollectionCandidateField = 'process_names' | 'process_pids' | 'target' | 'task_name';
 
+/** 表格列筛选候选项，由采集配置 meta 下发；未下发的列不展示筛选项 */
+export interface CollectionColumnFilterOptions {
+  collection_method?: string[];
+  collection_type?: string[];
+  execution_status?: string[];
+}
+
 export interface CollectionExecution extends CollectionExecutionKey {
-  collection_method: CollectionMethod;
+  collection_method: string;
   collection_type: CollectionType;
   creator: string;
   duration_ms: null | number;
@@ -63,6 +70,8 @@ export interface CollectionExecutionDetail extends CollectionExecution {
   // 缺省时前端回退到默认列，兼容未下发列定义的后端版本
   host_columns?: CollectionExecutionColumn[];
   hosts: CollectionExecutionHost[];
+  // 立即执行记录关联的计划 ID，重新执行、重试失败项、单主机重新采集时回传
+  source_task_id?: number;
   total_hosts: number;
 }
 
@@ -86,6 +95,10 @@ export interface CollectionExecutionKey {
 }
 
 export interface CollectionHistoryFilters {
+  // 采集方式筛选，取值为 perf / golang / java
+  collection_method: string[];
+  // 采集类型筛选，取值与后端下发的 collection_type 一致
+  collection_type: string[];
   ips: string[];
   process_names: string[];
   process_pids: string[];
@@ -102,6 +115,8 @@ export interface CollectionHistoryResult {
   data: CollectionExecution[];
   // 缺省时前端回退到默认列，兼容未下发列定义的后端版本
   task_columns?: CollectionTaskColumn[];
+  // 总行数未知（ES 读到查询上限、后端 API 模块未升级）时后端下发 null
+  total?: null | number;
 }
 
 export interface CollectionResultSelection extends CollectionExecutionKey {

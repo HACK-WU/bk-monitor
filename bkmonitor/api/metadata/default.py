@@ -125,7 +125,7 @@ class CreateDataIdResource(MetaDataAPIGWResource):
         space_uid = serializers.CharField(required=False)
         bk_biz_id = serializers.IntegerField(required=False)
         is_platform_data_id = serializers.BooleanField(required=False)
-        created_from = serializers.ChoiceField(required=False, choices=["bkgse", "bkdata"], default="bkgse")
+        created_from = serializers.ChoiceField(required=False, choices=["bkgse", "bkdata"])
 
 
 class CreateResultTableResource(MetaDataAPIGWResource):
@@ -837,6 +837,16 @@ class QueryTagValuesResource(MetaDataAPIGWResource):
             if "start_time" in attrs and attrs["start_time"] > attrs["end_time"]:
                 raise serializers.ValidationError("start_time 不能大于 end_time")
             return attrs
+
+
+class ResolveClusteringKafkaResource(MetaDataAPIGWResource):
+    """解析聚类 Kafka 连接和 KafkaChannel；不缓存认证信息。"""
+
+    action = "/app/metadata/resolve_clustering_kafka/"
+    method = "GET"
+
+    class RequestSerializer(MetadataBaseSerializer):
+        cluster_id = serializers.IntegerField(min_value=1)
 
 
 class QueryClusterInfoResource(MetaDataAPIGWResource):

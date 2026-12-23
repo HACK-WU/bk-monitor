@@ -96,7 +96,7 @@ export default class TableStore {
       const targetString = '';
       const objectType = item.target_object_type;
       const nodeType = item.target_node_type;
-      const biz = bizList.find(v => v.id === item.bk_biz_id) || { text: '' };
+      const biz = bizList.find(v => v.id === item.bk_biz_id) || { text: String(item.bk_biz_id ?? '') };
       const noticeGroupList = item.notice.user_groups;
       const noticeGroupNameList = item.notice.user_group_list.map(item => ({ name: item?.name, id: item?.id }));
       const intervalNotifyMode = intervalModeNames[item.notice.config.interval_notify_mode] || '';
@@ -165,7 +165,8 @@ export default class TableStore {
         categoryList: Array.isArray(item.service_category_data) ? item.service_category_data : [],
         updator: item.update_user,
         updateTime: item.update_time.slice(0, item.update_time.indexOf('+')),
-        addAllowed: item.add_allowed,
+        isBcsManaged: !!item.is_bcs_managed,
+        addAllowed: !item.is_bcs_managed && item.add_allowed,
         enabled: item.is_enabled,
         legacy: item.is_legacy,
         isInvalid: item.is_invalid,

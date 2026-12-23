@@ -16,7 +16,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from django.db import router
-from django.db.models import Q
+from django.db.models import BooleanField, Case, Func, Q, Value, When
+from django.db.models.functions import NullIf
 from django.utils.translation import gettext as _
 
 from alarm_backends.constants import CONST_MINUTES
@@ -32,15 +33,22 @@ from alarm_backends.service.fta_action import (
     BaseActionProcessor,
     get_action_timeout_setting,
 )
-from alarm_backends.service.fta_action.utils import PushActionProcessor, to_document
+from alarm_backends.service.fta_action.utils import (
+    DOCUMENT_ALERT_FIELDS,
+    PushActionProcessor,
+    prefetch_receiver_display_mappings,
+    to_document,
+)
 from alarm_backends.service.scheduler.app import app
 from alarm_backends.service.scheduler.tasks import perform_sharding_task
+from api.unify_query.query_user import backend_query_batch
 from bkmonitor.action.duty_manage import GroupDutyRuleManager
 from bkmonitor.action.serializers import DutyRuleDetailSlz
 from bkmonitor.documents import ActionInstanceDocument, AlertDocument
 from bkmonitor.documents.base import BulkActionType
 from bkmonitor.models import ActionInstance, ConvergeRelation
 from bkmonitor.models.strategy import DutyRule, DutyRuleRelation, UserGroup
+from bkmonitor.utils.db import JsonField
 from bkmonitor.utils.tenant import (
     bk_biz_id_to_bk_tenant_id,
     get_local_tenant_id,
@@ -70,6 +78,7 @@ def _resolve_action_tenant_id(processor) -> str | None:
 
 
 @app.task(ignore_result=True, queue="celery_running_action")
+@backend_query_batch()
 def run_action(action_type, action_info):
     """
     自愈动作的执行入口函数
@@ -323,6 +332,23 @@ def sync_action_instances_every_10_secs(last_sync_time=None):
         return
 
 
+def _actions_for_document_sync(action_ids):
+    # 同步只使用策略快照中的名称，数据库端裁掉包含查询配置和目标列表的 items。
+    # 保留历史快照的其余结构及空文本原本对应的 None；仅用于构造 ES 文档。
+    # json.dumps 会写出 NaN 等 MySQL 不认的 JSON，这类快照原样返回，否则整片查询报错。
+    document_strategy = Case(
+        When(
+            Func("strategy", function="JSON_VALID", output_field=BooleanField()),
+            then=Func("strategy", Value("$.items"), function="JSON_REMOVE"),
+        ),
+        default=NullIf("strategy", Value(""), output_field=JsonField()),
+        output_field=JsonField(),
+    )
+    return (
+        ActionInstance.objects.filter(id__in=action_ids).defer("strategy").annotate(document_strategy=document_strategy)
+    )
+
+
 @app.task(ignore_result=True, queue="celery_action_cron")
 def sync_actions_sharding_task(action_ids):
     """
@@ -340,10 +366,13 @@ def sync_actions_sharding_task(action_ids):
     }
     all_actions = []
     all_alerts = []
-    for instance in ActionInstance.objects.filter(id__in=action_ids):
-        all_alerts.extend(instance.alerts)
+    for instance in _actions_for_document_sync(action_ids):
+        # 构造文档只用首条告警；汇总记录的 alerts 是整个收敛组的告警并集。
+        all_alerts.extend(instance.alerts[:1])
         all_actions.append(instance)
-    all_alert_docs = {alert.id: alert for alert in AlertDocument.mget(ids=all_alerts)}
+    # 处理记录的目标和维度来自告警，其策略名称来自处理记录自身。
+    all_alert_docs = {alert.id: alert for alert in AlertDocument.mget(ids=all_alerts, fields=DOCUMENT_ALERT_FIELDS)}
+    receiver_display_maps = prefetch_receiver_display_mappings(all_actions)
     # 记录需要更新的主任务
     updated_parent_actions = {}
     for instance in all_actions:
@@ -354,7 +383,14 @@ def sync_actions_sharding_task(action_ids):
             updated_parent_actions.update({instance.parent_action_id: instance.generate_uuid})
         try:
             alert_doc = all_alert_docs.get(instance.alerts[0]) if instance.alerts else None
-            action_documents.append(to_document(instance, current_sync_time, alerts=[alert_doc] if alert_doc else None))
+            action_documents.append(
+                to_document(
+                    instance,
+                    current_sync_time,
+                    alerts=[alert_doc] if alert_doc else None,
+                    receiver_display_maps=receiver_display_maps,
+                )
+            )
         except BaseException as error:  # NOCC:broad-except(设计如此:)
             logger.exception(
                 "sync action error: %s , action_info %s",
@@ -427,7 +463,9 @@ def sync_updated_parent_actions(updated_parent_actions, alert_docs, current_sync
     updated_actions = failed_actions + partial_failed_actions
 
     # 批量处理需要更新的主任务实例
-    for instance in ActionInstance.objects.filter(id__in=updated_actions):
+    parent_instances = list(_actions_for_document_sync(updated_actions))
+    receiver_display_maps = prefetch_receiver_display_mappings(parent_instances)
+    for instance in parent_instances:
         try:
             # 获取对应的告警文档，用于ES同步
             alert_doc = alert_docs.get(instance.alerts[0]) if instance.alerts else None
@@ -441,7 +479,14 @@ def sync_updated_parent_actions(updated_parent_actions, alert_docs, current_sync
                 instance.status = ActionStatus.PARTIAL_FAILURE
 
             # 将更新后的实例转换为ES文档格式，准备批量同步
-            action_documents.append(to_document(instance, current_sync_time, alerts=[alert_doc] if alert_doc else None))
+            action_documents.append(
+                to_document(
+                    instance,
+                    current_sync_time,
+                    alerts=[alert_doc] if alert_doc else None,
+                    receiver_display_maps=receiver_display_maps,
+                )
+            )
         except BaseException as error:  # NOCC:broad-except(设计如此:)
             # 记录单个实例处理失败的情况，但不影响其他实例的处理
             logger.exception(

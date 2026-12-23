@@ -10,24 +10,6 @@ Metadata 当前已有 `RecordRule` 预计算链路，主要面向 bkbase V3 计�
 
 新的预计算模块面向 bkbase V4 链路，入口不再直接复用旧的 SQL 转换逻辑，而是先通过 unify-query 的 check 接口做只解析、只预览的路由与 MetricQL 生成，再基于返回信息创建 V4 recording rule flow。
 
-## Flow 独立网关配置
-
-RecordRule V4 的创建、更新、启停、删除和状态查询支持使用独立 BKBase 网关：
-
-```bash
-BKAPP_BKDATA_RECORD_RULE_API_BASE_URL="https://gateway.example.com/api/bk-base/prod/"
-```
-
-配置值是完整网关前缀，不包含 `/v4/apply/` 等接口路径，对应 Django 配置
-`BKDATA_RECORD_RULE_API_BASE_URL`。为空时沿用公共 BKBase 网关：优先使用
-`BKDATA_API_BASE_URL`，否则使用 `${BK_COMPONENT_API_URL}/api/bk-base/prod/`。
-
-修改环境变量后，需要重启执行 RecordRule 请求的服务和任务进程。
-该配置只影响 RecordRule V4 Flow，普通 DataLink 等调用继续使用公共网关；
-接口路径、鉴权、租户参数和 Flow 内容沿用现有协议，请求失败不会自动切换到公共网关。
-默认新网关已有依赖的源表和存储资源，本配置不执行资源迁移。
-后续公共网关切换完成后，可清空该配置，让 RecordRule V4 跟随公共网关。
-
 ## Unify Query 解析预览
 
 V4 预计算支持两种用户输入方式，分别对应 unify-query 的两个 check 接口：
@@ -177,7 +159,7 @@ V4 预计算支持两种用户输入方式，分别对应 unify-query 的两个 
 - `data` 是 V4 预计算解析的唯一事实源，不能为空。
 - `data[*].storage_type` 必须全部为 `victoria_metrics`。
 - 单条 record 只能解析出一个最终 `metricql` 字符串。
-- `data[*].result_table_id` 按 VMRT 处理，用于解析源表范围和自引用排除。
+- `data[*].result_table_id` 按 VMRT 处理，用于解析外部源表范围。
 - 失败时响应可能包含 `error`；本模块仅记录错误文本。
 
 ## V4 Flow 配置
@@ -269,8 +251,12 @@ DELETE /v4/namespaces/bkbase/flows/{flow_name}/
 
 - Flow 必须指定 `metadata.annotations.task_stopped`，字符串 `"false"` 表示期望运行，`"true"` 表示期望停止；不下发 `spec.desired_status`。
 - `VmSourceNode` 的源 RT 必须已有 VM storage。
-- `VmSourceNode.data` 的 namespace 和 name 均来自源表对应的 `ResultTableConfig`，不按 VMRT 推导资源名。
-- 如果 check 返回的源 VM RT 中包含当前预计算自身的输出 RT，需要在生成 `VmSourceNode` 前排除，避免自引用计算。
+- 外部来源的 `VmSourceNode.data` 的 namespace 和 name 来自源表对应的 `ResultTableConfig`，不按 VMRT 推导资源名。
+- 明确引用当前 record 的 PromQL 选择器从本组输出 VMRT 读取历史样本。Flow 复用输出节点声明的 namespace 和结果表名创建对应的 `VmSourceNode`。自引用按单条 record 识别。裸指标名和显式使用本组 data_label 的同名指标都绑定到本组完整输出表名（含 `.__default__`），例如 `{__name__="bkmonitor:<table_id>:<record>"}`。其他来源的同名指标可显式指定其他 data_label。原始声明保持不变。
+
+首次预览尚未分配输出表时，只查询外部选择器，组内所有自引用共计一个待创建的来源。此时自引用规则的 `metricql` 暂时返回原始 PromQL。首次正式执行会先创建输出表并发布路由，有自引用时等待 1 秒再解析完整表达式。未命中输出路由的自引用再等 1 秒重试一次。已有输出表时直接解析，无需等待。正式解析未命中本组输出路由时不下发。
+
+同组 B 引用 A 不会触发这项来源补充，组内配置顺序也不保证 B 能读到 A 本轮的结果。
 - `RecordingRuleNode.inputs` 指向一个或多个 `VmSourceNode.name`。
 - `RecordingRuleNode.output` 使用 group 创建时分配并固定的 VMRT；BKBase 的 ResultTable / VmStorageBinding 由 Flow 自动创建，监控侧不创建或下发对应 Config。
 - `interval` 当前支持 `1min`、`2min`、`5min`、`10min`。
@@ -432,10 +418,15 @@ class RecordRuleV4(BaseModelWithTime):
 
 ### API 封装复用
 
-`api/bkdata/default.py` 已有 V4 apply / delete 通用封装，V4 recording rule 不需要新增专用 bkdata API Resource：
+预计算 V4 Flow 通过公共 BKBase 网关访问，网关地址取自 `BKDATA_API_BASE_URL`，默认使用 `${BK_COMPONENT_API_URL}/api/bk-base/prod/`。
 
-- `ApplyDataLink` -> `POST /v4/apply/`
-- `DeleteDataLink` -> `DELETE /v4/namespaces/{namespace}/{kind}/{name}/`
+| 操作 | BKData 接口 | 单租户请求路径 |
+| --- | --- | --- |
+| 创建、更新、启停 | `ApplyDataLink` | `POST /v4/apply/` |
+| 查询状态 | `GetDataLink` | `GET /v4/namespaces/{namespace}/{kind}/{name}/` |
+| 删除 | `DeleteDataLink` | `DELETE /v4/namespaces/{namespace}/{kind}/{name}/` |
+
+多租户模式下，查询和删除路径在 `/v4/` 后包含 `tenants/{bk_tenant_id}/`。下发和查询使用目标租户的虚拟管理员身份，删除使用 `BK_DATA_PROJECT_MAINTAINER`。
 
 ### 定时任务
 
@@ -521,7 +512,7 @@ def refresh_record_rule_v4():
 | apply_config | POST | 解析并下发当前声明 |
 | list_configs | GET | 分页列表，支持 name、app、status 筛选 |
 
-请求提供 bk_biz_id 或 space_uid，租户来自认证上下文。配置参数 config 使用单 group 对象或其 YAML 字符串，无外层 groups；预解析可以附带已有规则 ID，以排除自身输出表。预解析仅构造内存中的声明输入，调用 Resolver 的只读解析方法，不创建数据库记录、输出元数据或 Flow。
+请求提供 bk_biz_id 或 space_uid，租户来自认证上下文。配置参数 config 使用单 group 对象或其 YAML 字符串，无外层 groups；预解析可以附带已有规则 ID，以复用已有输出绑定。预解析仅构造内存中的声明输入，调用 Resolver 的只读解析方法，不创建数据库记录、输出元数据或 Flow。
 
 新建／修改返回 saved、rule、config、execution。apply=true 时执行解析下发；execution.succeeded 表示执行结果，error 提供失败原因。下发失败保留已保存声明，可按 ID 重试。apply=false 只关闭本次请求的立即下发，auto_refresh 仍决定后台是否自动下发；需要人工发布时应在配置中设置 auto_refresh=false。
 

@@ -54,6 +54,7 @@ from metadata.models.data_link.data_link_configs import (
     VMStorageBindingConfig,
 )
 from metadata.models.data_link.relation import (
+    SimpleDatabusRelationError,
     _merge_graph_dual_write_sibling_databus,
     _resolve_rebuild_result_table_id,
     rebuild_bkbase_v4_datalink_relation,
@@ -61,6 +62,7 @@ from metadata.models.data_link.relation import (
     rebuild_simple_databus_relation,
 )
 from metadata.models.space.constants import EtlConfigs
+from metadata.models.space.space_table_id_redis import SpaceTableIDRedis
 from metadata.models.vm.utils import create_bkbase_data_link
 from metadata.service.federation_data_link import (
     FederationNamespaceConflictError,
@@ -68,6 +70,7 @@ from metadata.service.federation_data_link import (
 )
 from metadata.task.bkbase import _get_bkbase_components_config, _should_update_bkbase_component_field
 from metadata.task.tasks import (
+    _create_biz_standard_time_series_datalink_for_bkcc,
     _get_bk_biz_internal_data_ids,
     create_base_event_datalink_for_bkcc,
     create_basereport_datalink_for_bkcc,
@@ -1212,32 +1215,52 @@ def test_standard_v2_compose_prefers_existing_databus_when_data_id_config_missin
 
 
 @pytest.mark.django_db(databases="__all__")
-def test_register_to_bkbase_generates_name_when_data_id_config_missing(create_or_delete_records, mocker):
+@pytest.mark.parametrize(
+    ("data_name", "description", "expected_alias"),
+    [
+        ('指标 "请求数"', "按路径\n聚合", '指标 "请求数"'),
+        ("x", "", None),
+        ("指" * 128, "述" * 300, "指" * 100),
+    ],
+)
+def test_register_to_bkbase_generates_name_when_data_id_config_missing(
+    create_or_delete_records, mocker, settings, data_name, description, expected_alias
+):
     """DataSource 注册阶段允许在 DataIdConfig 缺失时生成并保存随机名称。"""
+    settings.ENABLE_MULTI_TENANT_MODE = True
+    mocker.patch("bkmonitor.utils.tenant.get_tenant_default_biz_id", return_value=2)
     ds = models.DataSource.objects.get(bk_data_id=50010)
+    ds.data_name = data_name
+    ds.data_description = description
     models.DataIdConfig.objects.filter(
         bk_tenant_id=ds.bk_tenant_id,
         namespace="bkmonitor",
         bk_data_id=ds.bk_data_id,
     ).delete()
-    mocker.patch.object(models.DataIdConfig, "compose_predefined_config", return_value={"kind": "DataId"})
-    mocker.patch.object(models.DataIdConfig, "compose_data_source_config", return_value={"kind": "DataSource"})
+    mocker.patch.object(models.DataSource, "mq_config", SimpleNamespace(topic="raw_metrics"))
+    mocker.patch.object(models.DataSource, "mq_cluster", SimpleNamespace(cluster_name="kafka1"))
     apply_mock = mocker.patch("metadata.models.data_source.api.bkdata.apply_data_link")
 
     ds.register_to_bkbase(bk_biz_id=1001, namespace="bkmonitor")
 
-    generated_name = models.DataIdConfig.objects.get(bk_tenant_id=ds.bk_tenant_id, bk_data_id=ds.bk_data_id).name
-    assert generated_name.startswith(f"bkm_did_{ds.bk_data_id}_")
-    assert models.DataIdConfig.objects.filter(
+    generated_name = models.DataIdConfig.objects.get(
         bk_tenant_id=ds.bk_tenant_id,
         namespace="bkmonitor",
         bk_data_id=ds.bk_data_id,
-        name=generated_name,
-    ).exists()
-    assert apply_mock.call_count == 2
-    data_id_call, data_source_call = apply_mock.call_args_list
-    assert data_id_call.kwargs == {"config": [{"kind": "DataId"}], "bk_tenant_id": ds.bk_tenant_id}
-    assert data_source_call.kwargs == {"config": [{"kind": "DataSource"}], "bk_tenant_id": ds.bk_tenant_id}
+    ).name
+    assert generated_name.startswith(f"bkm_did_{ds.bk_data_id}_")
+    apply_mock.assert_called_once()
+    (data_id,) = apply_mock.call_args.kwargs["config"]
+    assert apply_mock.call_args.kwargs["bk_tenant_id"] == ds.bk_tenant_id
+    assert data_id["kind"] == "DataId"
+    assert data_id["metadata"]["name"] == generated_name
+    assert data_id["spec"]["alias"] == expected_alias
+    assert data_id["spec"]["description"] == (description[:256] or generated_name)
+    assert data_id["spec"]["predefined"] == {
+        "dataId": ds.bk_data_id,
+        "channel": {"kind": "KafkaChannel", "namespace": "bkmonitor", "tenant": ds.bk_tenant_id, "name": "kafka1"},
+        "topic": "raw_metrics",
+    }
 
 
 @pytest.mark.django_db(databases="__all__")
@@ -2361,6 +2384,7 @@ def test_create_basereport_datalink_for_bkcc_metadata_part(create_or_delete_reco
     settings.ENABLE_MULTI_TENANT_MODE = True
 
     with (
+        patch.object(DataLink, "get_existing_component_config", return_value=None),
         patch.object(
             DataLink, "apply_data_link_with_retry", return_value={"status": "success"}
         ) as mock_apply_with_retry,
@@ -2416,6 +2440,7 @@ def test_create_basereport_datalink_for_bkcc_extra_source_metadata_part(create_o
     extra_source = "bkcc"
 
     with (
+        patch.object(DataLink, "get_existing_component_config", return_value=None),
         patch.object(
             DataLink, "apply_data_link_with_retry", return_value={"status": "success"}
         ) as mock_apply_with_retry,
@@ -4600,6 +4625,9 @@ def test_rebuild_simple_databus_relation_skips_unready_databus_status():
     )
 
     assert rebuild_simple_databus_relation(databus, dry_run=True) is None
+    for dry_run in (True, False):
+        with pytest.raises(SimpleDatabusRelationError, match=r"l_524509.*Failed.*Ok/Pending"):
+            rebuild_simple_databus_relation(databus, dry_run=dry_run, raise_on_skip=True)
 
 
 @pytest.mark.django_db(databases="__all__")
@@ -5733,6 +5761,7 @@ def test_create_base_event_datalink_for_bkcc_bkbase_part(create_or_delete_record
         {
             "kind": "Databus",
             "metadata": {
+                "annotations": {"task_stopped": "false"},
                 "labels": {"bk_biz_id": "1"},
                 "name": "base_1_agent_event",
                 "namespace": "bklog",
@@ -5777,6 +5806,158 @@ def test_create_bkbase_data_link_for_bk_exporter(create_or_delete_records, mocke
 @pytest.mark.django_db(databases="__all__")
 def test_create_bkbase_data_link_for_bk_standard(create_or_delete_records, mocker):
     _assert_new_vm_link(50012, DataLink.BK_STANDARD_TIME_SERIES, "std", mocker)
+
+
+@pytest.fixture
+def builtin_datalink_records(create_or_delete_records, mocker, settings):
+    settings.ENABLE_MULTI_TENANT_MODE = True
+    settings.ENABLE_PING_ALARM = True
+    settings.SPACE_BUILTIN_DATA_LINK_MODE = "biz"
+    mocker.patch("metadata.task.tasks.get_tenant_default_biz_id", return_value=42)
+    _prepare_ping_datalink_base_records("test_tenant", (42, 43), mocker)
+    models.ClusterInfo.objects.create(
+        bk_tenant_id="test_tenant",
+        cluster_id=910001,
+        cluster_name="test_events",
+        cluster_type=models.ClusterInfo.TYPE_ES,
+        domain_name="events.test",
+        port=9200,
+        is_default_cluster=True,
+    )
+    mocker.patch.object(models.DataSource, "refresh_gse_config_to_gse")
+    mocker.patch.object(models.DataSource, "refresh_outer_config")
+    mocker.patch("metadata.task.tasks.create_bkbase_data_link")
+    mocker.patch.object(DataLink, "apply_data_link")
+    mocker.patch.object(DataLink, "sync_basereport_metadata")
+
+
+@pytest.mark.django_db(databases="__all__")
+@pytest.mark.parametrize(
+    ("create_link", "data_name"),
+    [
+        (create_basereport_datalink_for_bkcc, "test_tenant_42_sys_base"),
+        (create_biz_ping_datalink_for_bkcc, "base_42_pingserver"),
+        (create_gather_up_datalink_for_bkcc, "base_42_bkmonitorbeat_gather_up"),
+        (create_base_event_datalink_for_bkcc, "base_42_agent_event"),
+        (create_system_proc_datalink_for_bkcc, "base_42_system_proc_perf"),
+        (create_system_proc_datalink_for_bkcc, "base_42_system_proc_port"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["biz", "tenant"])
+def test_builtin_datalink_creates_space_datasource(builtin_datalink_records, settings, create_link, data_name, mode):
+    settings.SPACE_BUILTIN_DATA_LINK_MODE = mode
+    create_link(bk_tenant_id="test_tenant", bk_biz_id=42)
+    ds = models.DataSource.objects.get(bk_tenant_id="test_tenant", data_name=data_name)
+    relations = models.SpaceDataSource.objects.filter(bk_data_id=ds.bk_data_id)
+    assert ds.space_uid == "bkcc__42"
+    if mode == "tenant":
+        assert ds.is_platform_data_id
+        assert ds.space_type_id == "all"
+        assert not relations.exists()
+        return
+
+    assert not ds.is_platform_data_id
+    assert ds.space_type_id == "bkcc"
+    assert relations.get().from_authorization is False
+
+    # 模拟旧版已建链但缺少归属，再连续补跑两次。
+    relations.delete()
+    models.DataSource.objects.filter(pk=ds.pk).update(space_type_id="all", space_uid="")
+    for _ in range(2):
+        create_link(bk_tenant_id="test_tenant", bk_biz_id=42)
+        ds.refresh_from_db()
+        assert (ds.space_type_id, ds.space_uid) == ("bkcc", "bkcc__42")
+        relation = relations.get()
+        assert (relation.bk_tenant_id, relation.space_type_id, relation.space_id) == ("test_tenant", "bkcc", "42")
+        assert not relation.from_authorization
+
+
+@pytest.mark.django_db(databases="__all__")
+@pytest.mark.parametrize("bk_biz_id", [0, -10])
+def test_builtin_datalink_skips_non_bkcc_biz(builtin_datalink_records, mocker, bk_biz_id):
+    create_source = mocker.patch.object(models.DataSource, "create_data_source")
+    for task in (
+        create_basereport_datalink_for_bkcc,
+        create_base_event_datalink_for_bkcc,
+        create_system_proc_datalink_for_bkcc,
+        create_biz_ping_datalink_for_bkcc,
+        create_gather_up_datalink_for_bkcc,
+    ):
+        task(bk_tenant_id="test_tenant", bk_biz_id=bk_biz_id)
+    _create_biz_standard_time_series_datalink_for_bkcc(
+        bk_tenant_id="test_tenant",
+        bk_biz_id=bk_biz_id,
+        data_name="test_builtin",
+        table_id="test_builtin.__default__",
+        data_label="test_builtin",
+        table_name_zh="test_builtin",
+        table_label="os",
+        result_table_fields=[],
+        data_source_options={},
+        create_data_source_options={},
+    )
+    create_source.assert_not_called()
+
+
+@pytest.mark.django_db(databases="__all__")
+def test_builtin_datalink_recovers_failed_initial_owner_write(builtin_datalink_records, mocker):
+    mocker.patch.object(models.DataSource, "_save_space_datasource", side_effect=RuntimeError("write failed"))
+    create_basereport_datalink_for_bkcc(bk_tenant_id="test_tenant", bk_biz_id=42)
+    ds = models.DataSource.objects.get(bk_tenant_id="test_tenant", data_name="test_tenant_42_sys_base")
+    assert models.SpaceDataSource.objects.get(bk_data_id=ds.pk).space_id == "42"
+
+
+@pytest.mark.django_db(databases="__all__")
+def test_check_builtin_datalink_repairs_existing_link_without_redeploy(builtin_datalink_records, mocker, settings):
+    from metadata.task.tasks import check_bkcc_space_builtin_datalink
+
+    settings.ENABLE_V2_VM_DATA_LINK = True
+    settings.ENABLE_SPACE_BUILTIN_DATA_LINK = True
+    create_basereport_datalink_for_bkcc(bk_tenant_id="test_tenant", bk_biz_id=42)
+    ds = models.DataSource.objects.get(data_name="test_tenant_42_sys_base")
+    relations = models.SpaceDataSource.objects.filter(bk_data_id=ds.pk)
+    relations.delete()
+    rebuild = mocker.patch("metadata.task.tasks.create_basereport_datalink_for_bkcc")
+    for kind in ("base_event", "system_proc", "gather_up", "biz_ping"):
+        mocker.patch(f"metadata.task.tasks.create_{kind}_datalink_for_bkcc")
+    check_bkcc_space_builtin_datalink([("test_tenant", 42)])
+    assert relations.get().space_id == "42"
+    rebuild.assert_not_called()
+
+
+@pytest.mark.django_db(databases="__all__")
+@pytest.mark.parametrize("mode", ["biz", "tenant"])
+@pytest.mark.parametrize(
+    ("create_link", "suffix"),
+    [
+        (create_basereport_datalink_for_bkcc, ".cpu_summary"),
+        (create_biz_ping_datalink_for_bkcc, "pingserver.__default__"),
+        (create_gather_up_datalink_for_bkcc, "gather_up.__default__"),
+    ],
+)
+def test_builtin_datalink_space_routes(builtin_datalink_records, settings, create_link, suffix, mode):
+    settings.SPACE_BUILTIN_DATA_LINK_MODE = mode
+    settings.IS_RESTRICT_DS_BELONG_SPACE = True
+    create_link(bk_tenant_id="test_tenant", bk_biz_id=42)
+    mapping = models.DataSourceResultTable.objects.get(bk_tenant_id="test_tenant", table_id__endswith=suffix)
+    # 外部存储申请已隔离，仅补入该结果表的 VM 映射，路由组装使用真实 ORM。
+    models.AccessVMRecord.objects.create(
+        bk_tenant_id="test_tenant",
+        result_table_id=mapping.table_id,
+        bk_base_data_id=mapping.bk_data_id,
+        vm_result_table_id="test_vm_table",
+    )
+    router = SpaceTableIDRedis()
+    owner = router._compose_data("bkcc", "42", bk_tenant_id="test_tenant")
+    other = router._compose_data("bkcc", "43", bk_tenant_id="test_tenant")
+    assert mapping.table_id not in router._compose_data("bkcc", "42", bk_tenant_id="other_tenant")
+    assert mapping.table_id in owner
+    if mode == "biz":
+        assert mapping.table_id not in other
+    else:
+        assert other[mapping.table_id]["filters"] == [{"bk_biz_id": "43"}]
+        # 租户模式保留运营业务对拆分指标的现有查询语义。
+        assert owner[mapping.table_id]["filters"] == ([{"bk_biz_id": "42"}] if suffix == ".cpu_summary" else [])
 
 
 @pytest.mark.django_db(databases="__all__")
@@ -6001,11 +6182,12 @@ def test_create_system_proc_datalink_for_bkcc(create_or_delete_records, mocker):
 
     bk_tenant_id = "test_tenant"
 
+    mocker.patch("bkmonitor.utils.tenant.get_tenant_default_biz_id", return_value=2)
     with (
+        patch.object(DataLink, "get_existing_component_config", return_value=None),
         patch.object(
             DataLink, "apply_data_link_with_retry", return_value={"status": "success"}
         ) as mock_apply_with_retry,
-        patch("bkmonitor.utils.tenant.get_tenant_default_biz_id", return_value=2),
     ):  # noqa
         # 调用多租户系统进程数据链路创建方法
         create_system_proc_datalink_for_bkcc(bk_tenant_id=bk_tenant_id, bk_biz_id=1)
@@ -6526,243 +6708,156 @@ def _prepare_bk_exporter_datalink(bk_biz_id: int = 1001):
 
 @pytest.mark.django_db(databases="__all__")
 @pytest.mark.parametrize(
-    ("cmdb_levels", "expected_transform_options"),
-    [
-        ([], {}),
-        (
-            ["bk_set_id"],
-            {
-                "exporter_cmdb": True,
-                "exporter_cmdb_rt": "2_bkm_1001_bkmonitor_time_series_50011__cmdb",
-            },
-        ),
-    ],
+    ("data_id", "expected_format"), [(50011, "bkmonitor_exporter_v1"), (50012, "bkmonitor_standard")]
 )
-def test_bk_exporter_cmdb_transform_options(
-    create_or_delete_records,
-    mocker,
-    settings,
-    cmdb_levels,
-    expected_transform_options,
+@pytest.mark.parametrize("multi_tenant", [False, True])
+@pytest.mark.parametrize("use_whitelist", [False, True])
+def test_plugin_cmdb_registration_and_toggle(
+    create_or_delete_records, mocker, settings, data_id, expected_format, multi_tenant, use_whitelist
 ):
-    """非空 cmdb_level_config 为 bk_exporter 开启 CMDB 输出，空列表保持旧配置。"""
-    settings.ENABLE_MULTI_TENANT_MODE = False
-    datalink, ds, rt = _prepare_bk_exporter_datalink()
-    models.ResultTableOption.create_option(
-        table_id=rt.table_id,
-        name=models.ResultTableOption.OPTION_CMDB_LEVEL_CONFIG,
-        value=cmdb_levels,
-        creator="pytest",
-        bk_tenant_id=rt.bk_tenant_id,
-    )
+    """经 VM 接入入口测试注册、重复下发和关闭：主路由始终只指向主表。"""
+    settings.ENABLE_MULTI_TENANT_MODE = multi_tenant
+    ds = models.DataSource.objects.get(bk_data_id=data_id)
+    table_id = f"1001_bkmonitor_time_series_{data_id}.__default__"
+    kwargs = dict(bk_biz_id=1001, data_source=ds, monitor_table_id=table_id, storage_cluster_name="vm-plat")
     mocker.patch("bkmonitor.utils.tenant.get_tenant_default_biz_id", return_value=2)
+    mocker.patch.object(DataLink, "get_existing_component_config", return_value=None)
+    remote = mocker.patch.object(DataLink, "apply_data_link_with_retry", return_value={"status": "success"})
 
-    configs = datalink.compose_configs(
-        bk_biz_id=1001,
-        data_source=ds,
-        table_id=rt.table_id,
-        storage_cluster_name="vm-plat",
-    )
+    if use_whitelist:
+        models.ResultTableOption.create_option(
+            bk_tenant_id=ds.bk_tenant_id,
+            table_id=table_id,
+            name=models.ResultTableOption.OPTION_ENABLE_FIELD_BLACK_LIST,
+            value=False,
+            creator="pytest",
+        )
+        models.ResultTableField.objects.create(
+            bk_tenant_id=ds.bk_tenant_id,
+            table_id=table_id,
+            field_name="example_metric",
+            field_type=models.ResultTableField.FIELD_TYPE_FLOAT,
+            tag=models.ResultTableField.FIELD_TAG_METRIC,
+            is_config_by_user=True,
+        )
+        models.ResultTableField.objects.create(
+            bk_tenant_id=ds.bk_tenant_id,
+            table_id=table_id,
+            field_name="bk_obj_id",
+            field_type=models.ResultTableField.FIELD_TYPE_STRING,
+            tag=models.ResultTableField.FIELD_TAG_DIMENSION,
+            is_config_by_user=True,
+        )
 
-    transform = _get_databus_config_payload(configs)["spec"]["transforms"][0]
-    if expected_transform_options:
-        expected_transform_options = dict(expected_transform_options)
-        saved_rt = ResultTableConfig.objects.get(data_link_name=datalink.pk)
-        expected_transform_options["exporter_cmdb_rt"] = f"2_{saved_rt.name}__cmdb"
-    assert {key: transform[key] for key in expected_transform_options} == expected_transform_options
-    if not expected_transform_options:
-        assert "exporter_cmdb" not in transform
-        assert "exporter_cmdb_rt" not in transform
-    assert ResultTableConfig.objects.filter(data_link_name=datalink.data_link_name).count() == 1
-    cmdb_result_table_configs = [
-        config
-        for config in configs
-        if config["kind"] == DataLinkKind.RESULTTABLE.value and config["metadata"]["name"].endswith("__cmdb")
-    ]
-    assert cmdb_result_table_configs == []
-    assert VMStorageBindingConfig.objects.filter(data_link_name=datalink.data_link_name).count() == 1
-    assert not models.ResultTable.objects.filter(table_id=f"{rt.table_id}__cmdb").exists()
-
-
-@pytest.mark.django_db(databases="__all__")
-def test_bk_exporter_cmdb_transform_uses_persisted_bkbase_table_id(
-    create_or_delete_records,
-    bk_exporter_reuse_enabled,
-    mocker,
-    settings,
-):
-    """组件复用时优先使用已回填的 BKBase 结果表 ID。"""
-    settings.ENABLE_MULTI_TENANT_MODE = False
-    datalink, ds, rt = _prepare_bk_exporter_datalink()
-    models.ResultTableOption.create_option(
-        table_id=rt.table_id,
-        name=models.ResultTableOption.OPTION_CMDB_LEVEL_CONFIG,
-        value=["bk_module_id"],
-        creator="pytest",
-        bk_tenant_id=rt.bk_tenant_id,
-    )
-    ResultTableConfig.objects.create(
-        name="legacy_rt",
-        namespace=datalink.namespace,
-        bk_tenant_id=datalink.bk_tenant_id,
-        data_link_name=datalink.data_link_name,
-        bk_biz_id=1001,
-        table_id=rt.table_id,
-        bkbase_table_id="9527_legacy_rt",
-    )
-    mocker.patch("bkmonitor.utils.tenant.get_tenant_default_biz_id", return_value=2)
-
-    configs = datalink.compose_configs(
-        bk_biz_id=1001,
-        data_source=ds,
-        table_id=rt.table_id,
-        storage_cluster_name="vm-plat",
-        existing_context=ExistingComponentContext.from_datalink(datalink),
-    )
-
-    transform = _get_databus_config_payload(configs)["spec"]["transforms"][0]
-    assert transform["exporter_cmdb"] is True
-    assert transform["exporter_cmdb_rt"] == "9527_legacy_rt__cmdb"
-    assert ResultTableConfig.objects.filter(data_link_name=datalink.data_link_name).count() == 1
-    assert not models.ResultTable.objects.filter(table_id=f"{rt.table_id}__cmdb").exists()
-
-
-@pytest.mark.django_db(databases="__all__")
-def test_bk_exporter_disables_cmdb_transform_without_extra_result_table_config(
-    create_or_delete_records,
-    bk_exporter_reuse_enabled,
-    mocker,
-    settings,
-):
-    """CMDB 输出只修改 Databus；关闭配置后移除参数且始终只有主 ResultTableConfig。"""
-    settings.ENABLE_MULTI_TENANT_MODE = False
-    datalink, ds, rt = _prepare_bk_exporter_datalink()
-    cmdb_option = models.ResultTableOption.create_option(
-        table_id=rt.table_id,
+    create_bkbase_data_link(**kwargs)
+    initial = remote.call_args.args[0]
+    main_bus = _get_databus_config_payload(initial)["spec"]
+    assert len(initial) == 3
+    assert "exporter_cmdb" not in main_bus["transforms"][0]
+    main_rt = next(c for c in initial if c["kind"] == "ResultTable")
+    main_name = main_rt["metadata"]["name"]
+    cmdb_name = f"{main_name}_cmdb"
+    main_rt_id = f"{main_rt['spec']['bizId']}_{main_name}"
+    cmdb_rt_id = f"{main_rt_id}_cmdb"
+    option = models.ResultTableOption.create_option(
+        bk_tenant_id=ds.bk_tenant_id,
+        table_id=table_id,
         name=models.ResultTableOption.OPTION_CMDB_LEVEL_CONFIG,
         value=["bk_set_id"],
         creator="pytest",
-        bk_tenant_id=rt.bk_tenant_id,
     )
-    mocker.patch("bkmonitor.utils.tenant.get_tenant_default_biz_id", return_value=2)
-    compose_kwargs = {
-        "bk_biz_id": 1001,
-        "data_source": ds,
-        "table_id": rt.table_id,
-        "storage_cluster_name": "vm-plat",
-    }
-
-    datalink.compose_configs(**compose_kwargs)
-    assert ResultTableConfig.objects.filter(data_link_name=datalink.data_link_name).count() == 1
-    persisted_name = ResultTableConfig.objects.get(data_link_name=datalink.pk).name
-    cmdb_option.delete()
-    existing_context = ExistingComponentContext.from_datalink(datalink)
-    configs = datalink.compose_configs(existing_context=existing_context, **compose_kwargs)
-
-    result_table_names = {
-        config["metadata"]["name"] for config in configs if config["kind"] == DataLinkKind.RESULTTABLE.value
-    }
-    assert result_table_names == {persisted_name}
-    transform = _get_databus_config_payload(configs)["spec"]["transforms"][0]
-    assert "exporter_cmdb" not in transform
-    assert "exporter_cmdb_rt" not in transform
-    assert existing_context.leftover() == {}
-
-
-@pytest.mark.django_db(databases="__all__")
-@pytest.mark.parametrize("cmdb_levels", [[], ["bk_set_id"]])
-def test_bk_standard_cmdb_transform_options(create_or_delete_records, mocker, settings, cmdb_levels):
-    """bk_standard 仅在 cmdb_level_config 非空时开启 CMDB 输出。"""
-    settings.ENABLE_MULTI_TENANT_MODE = False
-    ds = models.DataSource.objects.get(bk_data_id=50012)
-    rt = models.ResultTable.objects.get(table_id="1001_bkmonitor_time_series_50012.__default__")
-    datalink = DataLink.objects.create(
-        data_link_name=utils.compose_bkdata_data_id_name(ds.data_name, DataLink.BK_STANDARD_TIME_SERIES),
-        namespace="bkmonitor",
-        bk_tenant_id="system",
-        data_link_strategy=DataLink.BK_STANDARD_TIME_SERIES,
+    create_bkbase_data_link(**kwargs)
+    enabled = remote.call_args.args[0]
+    bus = _get_databus_config_payload(enabled)["spec"]
+    assert bus["sinks"] == main_bus["sinks"]
+    assert len(bus["sinks"]) == 1
+    assert bus["transforms"][0]["format"] == expected_format
+    assert bus["transforms"][0]["exporter_cmdb"] is True
+    assert bus["transforms"][0]["exporter_cmdb_rt"] == cmdb_rt_id
+    rt_resources = {c["metadata"]["name"]: c for c in enabled if c["kind"] == "ResultTable"}
+    assert set(rt_resources) == {main_name, cmdb_name}
+    assert rt_resources[cmdb_name]["spec"]["bizId"] == main_rt["spec"]["bizId"]
+    binding = next(c for c in enabled if c["kind"] == "VmStorageBinding" and c["metadata"]["name"] == cmdb_name)
+    assert binding["spec"]["data"]["name"] == cmdb_name
+    assert binding["spec"]["storage"]["name"] == "vm-plat"
+    initial_binding = next(c for c in initial if c["kind"] == "VmStorageBinding")
+    main_binding = next(
+        c for c in enabled if c["kind"] == "VmStorageBinding" and c["metadata"]["name"] == bus["sinks"][0]["name"]
     )
-    models.ResultTableOption.create_option(
-        table_id=rt.table_id,
-        name=models.ResultTableOption.OPTION_CMDB_LEVEL_CONFIG,
-        value=cmdb_levels,
-        creator="pytest",
-        bk_tenant_id=rt.bk_tenant_id,
-    )
-    mocker.patch("bkmonitor.utils.tenant.get_tenant_default_biz_id", return_value=2)
-
-    configs = datalink.compose_configs(
-        bk_biz_id=1001,
-        data_source=ds,
-        table_id=rt.table_id,
-        storage_cluster_name="vm-plat",
-    )
-
-    transform = _get_databus_config_payload(configs)["spec"]["transforms"][0]
-    assert transform["format"] == "bkmonitor_standard"
-    if cmdb_levels:
-        assert transform["exporter_cmdb"] is True
-        assert (
-            transform["exporter_cmdb_rt"] == f"2_{ResultTableConfig.objects.get(data_link_name=datalink.pk).name}__cmdb"
-        )
+    expected_filter = None
+    if use_whitelist:
+        assert initial_binding["spec"]["filter"] == {
+            "kind": "Whitelist",
+            "metrics": ["example_metric"],
+            "tags": ["bk_obj_id"],
+        }
+        expected_filter = {
+            "kind": "Whitelist",
+            "metrics": ["example_metric"],
+            "tags": ["bk_obj_id", "bk_inst_id", "result_table_id", "app_for_bkbase_system_rt"],
+        }
     else:
-        assert "exporter_cmdb" not in transform
-        assert "exporter_cmdb_rt" not in transform
-    assert ResultTableConfig.objects.filter(data_link_name=datalink.data_link_name).count() == 1
-    assert VMStorageBindingConfig.objects.filter(data_link_name=datalink.data_link_name).count() == 1
-    assert not models.ResultTable.objects.filter(table_id=f"{rt.table_id}__cmdb").exists()
+        assert initial_binding["spec"]["filter"] is None
+    assert main_binding["spec"]["filter"] == binding["spec"]["filter"] == expected_filter
+    if multi_tenant:
+        assert binding["spec"]["data"]["tenant"] == binding["spec"]["storage"]["tenant"] == ds.bk_tenant_id
+    assert models.AccessVMRecord.objects.get(result_table_id=table_id).vm_result_table_id == main_rt_id
+
+    # 即使映射尚未回填，VM 接入记录也要从两张 RT 中选中主表。
+    BkBaseResultTable.objects.filter(monitor_table_id=table_id).update(bkbase_table_id="")
+    with patch.object(DataLink, "sync_metadata"):
+        create_bkbase_data_link(**kwargs)
+    assert models.AccessVMRecord.objects.get(result_table_id=table_id).vm_result_table_id == main_rt_id
+    assert remote.call_args.args[0] == enabled
+    option.value = "[]"
+    option.save(update_fields=["value"])
+    create_bkbase_data_link(**kwargs)
+    assert remote.call_args.args[0] == initial
+    assert ResultTableConfig.objects.get(name=cmdb_name).bkbase_table_id == cmdb_rt_id
+    assert VMStorageBindingConfig.objects.get(name=cmdb_name).bkbase_result_table_name == cmdb_name
 
 
 @pytest.mark.django_db(databases="__all__")
-def test_bk_standard_cmdb_transform_uses_persisted_bkbase_table_id(
-    create_or_delete_records,
-    mocker,
-    settings,
+@pytest.mark.parametrize(
+    ("data_id", "strategy"), [(50011, DataLink.BK_EXPORTER_TIME_SERIES), (50012, DataLink.BK_STANDARD_TIME_SERIES)]
+)
+def test_plugin_cmdb_uses_persisted_rt_and_adopts_bkbase_components(
+    create_or_delete_records, mocker, settings, data_id, strategy
 ):
-    """bk_standard 组件复用时基于主表已回填的 BKBase ID 生成 CMDB 目标表名。"""
+    """既有 BKBase 表 ID 决定关联表归属；复用已同步的无主关联组件。"""
     settings.ENABLE_MULTI_TENANT_MODE = False
-    ds = models.DataSource.objects.get(bk_data_id=50012)
-    rt = models.ResultTable.objects.get(table_id="1001_bkmonitor_time_series_50012.__default__")
-    datalink = DataLink.objects.create(
-        data_link_name=utils.compose_bkdata_data_id_name(ds.data_name, DataLink.BK_STANDARD_TIME_SERIES),
-        namespace="bkmonitor",
-        bk_tenant_id="system",
-        data_link_strategy=DataLink.BK_STANDARD_TIME_SERIES,
+    ds = models.DataSource.objects.get(bk_data_id=data_id)
+    table_id = f"1001_bkmonitor_time_series_{data_id}.__default__"
+    link = DataLink.objects.create(
+        data_link_name="plugin", bk_tenant_id=ds.bk_tenant_id, namespace="bkmonitor", data_link_strategy=strategy
     )
+    scope = dict(namespace=link.namespace, bk_tenant_id=link.bk_tenant_id, bk_biz_id=1001)
+    ResultTableConfig.objects.create(
+        **scope, name="legacy_resource", data_link_name=link.pk, table_id=table_id, bkbase_table_id="9527_legacy_rt"
+    )
+    cmdb_name = "legacy_rt_cmdb"
+    mirror_rt = ResultTableConfig.objects.create(**scope, name=cmdb_name)
+    mirror_binding = VMStorageBindingConfig.objects.create(**scope, name=cmdb_name, bkbase_result_table_name=cmdb_name)
     models.ResultTableOption.create_option(
-        table_id=rt.table_id,
+        bk_tenant_id=ds.bk_tenant_id,
+        table_id=table_id,
         name=models.ResultTableOption.OPTION_CMDB_LEVEL_CONFIG,
         value=["bk_module_id"],
         creator="pytest",
-        bk_tenant_id=rt.bk_tenant_id,
-    )
-    ResultTableConfig.objects.create(
-        name="legacy_standard_rt",
-        namespace=datalink.namespace,
-        bk_tenant_id=datalink.bk_tenant_id,
-        data_link_name=datalink.data_link_name,
-        bk_biz_id=1001,
-        table_id=rt.table_id,
-        bkbase_table_id="9527_legacy_standard_rt",
     )
     mocker.patch("bkmonitor.utils.tenant.get_tenant_default_biz_id", return_value=2)
-    existing_context = ExistingComponentContext.from_datalink(datalink)
-
-    configs = datalink.compose_configs(
-        bk_biz_id=1001,
-        data_source=ds,
-        table_id=rt.table_id,
-        storage_cluster_name="vm-plat",
-        existing_context=existing_context,
-    )
-
+    kwargs = dict(bk_biz_id=1001, data_source=ds, table_id=table_id, storage_cluster_name="vm-plat")
+    configs = link.compose_configs(**kwargs)
     transform = _get_databus_config_payload(configs)["spec"]["transforms"][0]
-    assert transform["format"] == "bkmonitor_standard"
-    assert transform["exporter_cmdb"] is True
-    assert transform["exporter_cmdb_rt"] == "9527_legacy_standard_rt__cmdb"
-    assert existing_context.leftover() == {}
-    assert ResultTableConfig.objects.filter(data_link_name=datalink.data_link_name).count() == 1
-    assert not models.ResultTable.objects.filter(table_id=f"{rt.table_id}__cmdb").exists()
+    assert transform["exporter_cmdb_rt"] == "9527_legacy_rt_cmdb"
+    rt_config = next(c for c in configs if c["kind"] == "ResultTable" and c["metadata"]["name"] == cmdb_name)
+    assert rt_config["spec"]["bizId"] == 9527
+    mirror_rt.refresh_from_db()
+    mirror_binding.refresh_from_db()
+    assert mirror_rt.data_link_name == mirror_binding.data_link_name == link.pk
+    existing = ExistingComponentContext.from_datalink(link)
+    assert link.compose_configs(existing_context=existing, **kwargs) == configs
+    assert existing.leftover() == {}
 
 
 @pytest.mark.django_db(databases="__all__")
@@ -8368,9 +8463,29 @@ def test_cleanup_failure_policy(mocker, strict):
     component.delete.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({"code": "1558025", "message": "资源不存在.", "data": "Resource not found."}, True),
+        ({"code": 1558025}, True),
+        ({"message": "资源不存在."}, True),
+        ({"data": "资源不存在."}, True),
+        ({"data": "RESOURCE NOT FOUND"}, True),
+        ({"code": 500, "message": "internal error"}, False),
+        (None, False),
+    ],
+)
+def test_is_remote_component_not_found(data, expected):
+    error = BKAPIError(result={})
+    error.data = data
+    assert DataLink._is_remote_component_not_found(error) is expected
+
+
 def test_strict_cleanup_accepts_remote_absence(mocker):
     component = mocker.Mock(kind="Databus", name="old-databus")
-    component.delete_config.side_effect = RuntimeError("not found")
-    link = SimpleNamespace(data_link_name="test", _is_remote_component_not_found=lambda error: True)
+    component.delete_config.side_effect = BKAPIError(result={"code": "1558025", "message": "资源不存在."})
+    link = SimpleNamespace(
+        data_link_name="test", _is_remote_component_not_found=DataLink._is_remote_component_not_found
+    )
     DataLink._cleanup_absent_components(link, [component], raise_on_error=True)
     component.delete.assert_called_once()

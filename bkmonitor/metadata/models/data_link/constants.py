@@ -15,8 +15,11 @@ class DataLinkNameScene(Enum):
     """BKBase 资源命名场景；短码用于资源名，调用方使用有业务含义的枚举成员。"""
 
     # bkm_ + 场景 + _ + 最长 19 位来源 ID + _ + 12 位随机串，总长不超过 40。
+    METRIC_DORIS_RAW = "mdr"
+    METRIC_DORIS_AGGREGATE = "mda"
     DATA_ID = "did"  # 已有 DataId 注册
     STANDARD_V2_TIME_SERIES = "ts"  # 标准 V2 时序
+    UPTIMECHECK = "up"  # 共享拨测
     STANDARD_PLUGIN = "std"  # 标准插件
     EXPORTER_PLUGIN = "exp"  # Exporter 插件
     GRAPH = "gr"  # 图谱 DataLink
@@ -25,6 +28,7 @@ class DataLinkNameScene(Enum):
     RECORD_RULE = "rr"  # 预计算输出
     FEDERAL_PROXY = "fp"  # 联邦父集群
     FEDERAL_SUBSET = "fs"  # 联邦子集群
+    LOG_CLUSTERING_SINK = "lcs"  # 日志聚类包装 Sink
 
 
 class DataLinkKind(Enum):
@@ -37,6 +41,7 @@ class DataLinkKind(Enum):
     GRAPHRELATIONBINDING = "GraphRelationBinding"
     ESSTORAGEBINDING = "ElasticSearchBinding"
     DORISBINDING = "DorisBinding"
+    FLOW = "Flow"
     DATABUS = "Databus"
     KAFKACHANNEL = "KafkaChannel"
     CONDITIONALSINK = "ConditionalSink"
@@ -48,6 +53,7 @@ class DataLinkKind(Enum):
     DORIS = "Doris"
     SURREALDB = "SurrealDB"
     SURREALDBBINDING = "SurrealDBBinding"
+    LOGCLUSTERINGSINK = "LogClusteringSink"
 
     choices_labels = (
         (DATAID, "dataids"),
@@ -57,6 +63,7 @@ class DataLinkKind(Enum):
         (ESSTORAGEBINDING, "elasticsearchbindings"),
         (DORISBINDING, "dorisbindings"),
         (DATABUS, "databuses"),
+        (FLOW, "flows"),
         (CONDITIONALSINK, "conditionalsinks"),
         (BASEREPORTSINK, "basereportsinks"),
         (SINK, "sinks"),
@@ -67,6 +74,7 @@ class DataLinkKind(Enum):
         (KAFKACHANNEL, "kafkachannels"),
         (SURREALDB, "surrealdbs"),
         (SURREALDBBINDING, "surrealdbbindings"),
+        (LOGCLUSTERINGSINK, "logclusteringsinks"),
     )
 
     @classmethod

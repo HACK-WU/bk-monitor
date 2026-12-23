@@ -147,6 +147,19 @@ class BaseDocument(Document):
         return f"{cls.Index.name}_*_read"
 
     @classmethod
+    def build_read_index_name_by_timestamp(cls, timestamp: int) -> str:
+        """按时间戳推导数据所在的读索引名。
+
+        索引按天拆分，日期串必须与写入路径 `_get_index` 保持同一口径：后者用
+        `arrow.get(index_time).strftime(INDEX_TIME_FORMAT)`（arrow 默认 UTC）。
+        若改用本地时区，跨天边界会错一天，导致查询落到不存在的索引上。
+
+        :param timestamp: 决定索引归属的时间戳（秒），需与写入时的 get_index_time 同源
+        """
+        date_str = arrow.get(int(timestamp)).strftime(cls.INDEX_TIME_FORMAT)
+        return cls.get_read_index_name(cls.Index.name, date_str)
+
+    @classmethod
     def search(cls, using=None, index=None, start_time=None, end_time=None, days=0, all_indices=False):
         if index:
             # 如果提供了特定的索引，则直接用它来查询
@@ -161,9 +174,10 @@ class BaseDocument(Document):
         return super().search(using=using, index=index).params(ignore_unavailable=True)
 
     def prepare_action(self, action=BulkActionType.CREATE, skip_empty: bool = True):
+        index_override = getattr(self, "_es_index_override", None)
         data = {
             "_op_type": action,
-            "_index": self._get_index(),
+            "_index": index_override or self._get_index(),
         }
 
         if hasattr(self, "id"):
@@ -173,7 +187,14 @@ class BaseDocument(Document):
         if action == BulkActionType.UPDATE:
             # update 参数需要特殊处理
             # 参考：https://www.elastic.co/guide/en/elasticsearch/reference/current/docs-bulk.html#bulk-update
-            data["doc"] = self.to_dict(skip_empty=skip_empty)
+            update_script = getattr(self, "_es_update_script", None)
+            if update_script is not None:
+                data["script"] = update_script
+                retry_on_conflict = getattr(self, "_es_retry_on_conflict", 3)
+                if retry_on_conflict:
+                    data["retry_on_conflict"] = retry_on_conflict
+            else:
+                data["doc"] = self.to_dict(skip_empty=skip_empty)
         elif action == BulkActionType.UPSERT:
             # 如果存在，就增量更新；如果不存在，就直接插入
             # 参考：https://www.elastic.co/guide/en/elasticsearch/reference/current/docs-update.html#doc_as_upsert

@@ -24,7 +24,7 @@ from typing import Any
 import arrow
 import xxhash
 from django.conf import settings
-from django.db import transaction
+from django.db import router, transaction
 from django.db.models import Model, QuerySet
 from django.utils import timezone
 from django.utils.translation import gettext as _
@@ -46,6 +46,7 @@ from bkmonitor.data_source import load_data_source
 from bkmonitor.data_source.promql_expression import compile_promql_expression
 from bkmonitor.data_source.unify_query.functions import add_expression_functions
 from bkmonitor.dataflow.constant import AccessStatus
+from bkmonitor.db_routers import using_db
 from bkmonitor.middlewares.source import get_source_app_code
 from bkmonitor.models import Action as ActionModel
 from bkmonitor.models import ActionConfig, ActionNoticeMapping, NoticeTemplate, UserGroup
@@ -93,6 +94,15 @@ from bkmonitor.strategy.serializers import (
     TimeSeriesForecastingSerializer,
     YearRoundAmplitudeSerializer,
     YearRoundRangeSerializer,
+)
+from bkmonitor.strategy.strict_kpi import (
+    BKFARA_RESOURCE,
+    KPI_BKM,
+    KPI_STRICT_LEGACY_ROUTE_KEY,
+    KPI_STRICT_PLAN_ID,
+    clear_stale_strict_model,
+    is_strict_kpi,
+    reset_bkm_preparation,
 )
 from bkmonitor.utils.time_tools import parse_time_compare_abbreviation, strftime_local
 from bkmonitor.utils.user import get_global_user
@@ -1001,6 +1011,7 @@ class Algorithm(AbstractConfig):
         self.id = id
         self.type = type
         self.config = config
+        self.persist_route_service_name = False
         self.level = level
         self.unit_prefix = unit_prefix
         self.strategy_id = strategy_id
@@ -1017,6 +1028,7 @@ class Algorithm(AbstractConfig):
         }
 
     def _create(self):
+        clear_stale_strict_model(self.type, self.config)
         algorithm = AlgorithmModel.objects.create(
             type=self.type,
             config=self.config,
@@ -1091,6 +1103,7 @@ class Algorithm(AbstractConfig):
             or not isinstance(algorithm.config, Mapping)
             or not isinstance(self.config, Mapping)
         ):
+            clear_stale_strict_model(self.type, self.config)
             return self.config
 
         serializer_class = self.Serializer.AlgorithmSerializers.get(self.type)
@@ -1111,6 +1124,10 @@ class Algorithm(AbstractConfig):
         base_ai_service_control_config = {
             key: value for key, value in algorithm.config.items() if key in ai_service_control_field_names
         }
+        if is_strict_kpi(algorithm.type, algorithm.config) and not is_strict_kpi(self.type, self.config):
+            # 切出严格方案时不继承其专用部署。同方案修正旧模型名时保留灰度开关。
+            base_ai_service_control_config.pop("service_name", None)
+            base_ai_service_control_config.pop("grey_to_bkfara", None)
         request_ai_service_control_config = {
             key: value for key, value in self.config.items() if key in ai_service_control_field_names
         }
@@ -1119,6 +1136,10 @@ class Algorithm(AbstractConfig):
         )
 
         merged_config.update(merged_ai_service_control_config)
+        clear_stale_strict_model(self.type, merged_config)
+        if self.persist_route_service_name:
+            # On route rollback "default" is the saved model, not a serializer default to ignore.
+            merged_config["service_name"] = self.config["service_name"]
         return merged_config
 
     def save(self):
@@ -1354,6 +1375,19 @@ class QueryConfig(AbstractConfig):
         self.id = id
         self.metric_id = metric_id or ""
         self.instance = instance
+        # 存量脏数据自愈 + 写入兜底：custom/event 未显式提供 custom_event_name 时，按 metric_id 补齐。
+        # metric_id 格式为 custom.event.<结果表>.<事件名|__INDEX__>，事件名本身可能包含点，
+        # 因此必须用 result_table_id 精确剥离前缀而不能按点切分；前缀不匹配时不猜测（保持缺省）。
+        # 显式传空串表示"整个事件源"，不做覆盖。
+        if (
+            data_source_label == DataSourceLabel.CUSTOM
+            and data_type_label == DataTypeLabel.EVENT
+            and "custom_event_name" not in kwargs
+        ):
+            prefix = f"{DataSourceLabel.CUSTOM}.{DataTypeLabel.EVENT}.{kwargs.get('result_table_id') or ''}."
+            metric_suffix = self.metric_id[len(prefix) :] if self.metric_id.startswith(prefix) else ""
+            if metric_suffix:
+                kwargs["custom_event_name"] = "" if metric_suffix == "__INDEX__" else metric_suffix
         serializer_class = self.get_serializer_class(data_source_label, data_type_label)
         serializer = serializer_class(data=kwargs)
         serializer.is_valid(raise_exception=True)
@@ -1638,6 +1672,7 @@ class Item(AbstractConfig):
         )
         if isinstance(self.query_output_config, dict):
             self.validate_query_output_compatibility(self.query_output_config)
+        self.persist_route_time_delay = False
 
         if metric_type:
             self.metric_type = metric_type
@@ -1980,7 +2015,8 @@ class Item(AbstractConfig):
                 item.functions = self.functions
                 item.origin_sql = self.origin_sql
                 item.metric_type = self.metric_type
-                item.time_delay = self.time_delay if self.time_delay else item.time_delay
+                if self.time_delay or self.persist_route_time_delay:
+                    item.time_delay = self.time_delay
                 if self.query_output_config is not QUERY_OUTPUT_CONFIG_EMPTY:
                     item.meta = self.update_query_output_meta(item.meta, self.query_output_config)
                 if self.access_lookback_periods is not serializers.empty:
@@ -2466,6 +2502,7 @@ class Strategy(AbstractConfig):
                 # 自动生成优先级分组key
                 priority_group_key = self.get_priority_group_key(self.bk_biz_id, self.items)
 
+        is_bcs_managed = bool(self.id and self.instance and self.instance.bcs_rule_key)
         config = {
             "id": self.id,
             "version": self.version,
@@ -2490,7 +2527,8 @@ class Strategy(AbstractConfig):
             "path": self.path,
             "priority": self.priority,
             "priority_group_key": priority_group_key,
-            "edit_allowed": self.source != DATALINK_SOURCE,
+            "is_bcs_managed": is_bcs_managed,
+            "edit_allowed": self.source != DATALINK_SOURCE and not is_bcs_managed,
         }
 
         config["metric_type"] = config["items"][0]["metric_type"] if config["items"] else ""
@@ -3130,7 +3168,15 @@ class Strategy(AbstractConfig):
 
         return content
 
-    def save(self, rollback=False, *, audit_operator=None):
+    def save(
+        self,
+        rollback=False,
+        *,
+        audit_operator=None,
+        save_algorithm=True,
+        bcs_rule_key: str | None = None,
+        check_current=None,
+    ):
         """
         保存策略配置
 
@@ -3154,7 +3200,17 @@ class Strategy(AbstractConfig):
         for item in self.items:
             item.normalize_query_dimensions(self.bk_biz_id)
             item.align_no_data_dimensions(self.bk_biz_id)
-        need_access_aiops, algorithm_name = self.check_aiops_access()
+        strict_route_save = (
+            self.id > 0
+            and settings.IS_ACCESS_BK_DATA
+            and any(
+                algorithm.type == AlgorithmModel.AlgorithmChoices.IntelligentDetect
+                for item in self.items
+                for algorithm in item.algorithms
+            )
+        )
+        if not strict_route_save:
+            need_access_aiops, algorithm_name = self.check_aiops_access(save_algorithm=save_algorithm and not rollback)
         self.Serializer.validate_dynamic_alert_level(self.to_dict())
 
         if not rollback:
@@ -3174,9 +3230,28 @@ class Strategy(AbstractConfig):
             history = None
 
         try:
-            with transaction.atomic():
+            # select_for_update uses the write router, which need not select the default connection.
+            write_db = router.db_for_write(StrategyModel)
+            with transaction.atomic(using=write_db):
                 if self.id > 0:
-                    strategy = StrategyModel.objects.get(id=self.id, bk_biz_id=self.bk_biz_id)
+                    strategy = StrategyModel.objects.select_for_update().get(id=self.id, bk_biz_id=self.bk_biz_id)
+                    if strategy.bcs_rule_key and strategy.bcs_rule_key != bcs_rule_key:
+                        raise ValidationError(_("BCS 内置策略仅支持启停和克隆"))
+                    if bcs_rule_key:
+                        # 以加锁时的开关为准，避免导入覆盖用户刚刚做的启停。
+                        self.is_enabled = strategy.is_enabled
+                    if check_current is not None:
+                        # 锁定主记录后从同一写库重读子配置，校验通过前不能改动主表或子表。
+                        with using_db(write_db):
+                            check_current(strategy)
+                    if strict_route_save:
+                        # A full save can omit the backend-owned route and delay.
+                        previous = Strategy.from_models([strategy])[0]
+                        need_access_aiops, algorithm_name = self.check_aiops_access(
+                            previous, save_algorithm=save_algorithm and not rollback
+                        )
+                        if history:
+                            history.content = self.get_history_content()
 
                     strategy.name = self.name
                     strategy.scenario = self.scenario
@@ -3222,7 +3297,10 @@ class Strategy(AbstractConfig):
                     if history.strategy_id == 0:
                         history.strategy_id = self.id
                     history.status = True
-                    history.save(update_fields=["strategy_id", "status"])
+                    fields = ["strategy_id", "status"]
+                    if strict_route_save:
+                        fields.append("content")
+                    history.save(update_fields=fields)
 
                 if need_access_aiops:
                     self.access_aiops(algorithm_name)
@@ -3240,7 +3318,7 @@ class Strategy(AbstractConfig):
                 history.save(update_fields=["message"])
             raise
 
-    def check_aiops_access(self):
+    def check_aiops_access(self, previous_strategy=None, *, save_algorithm=False):
         """
         检查智能监控接入配置
         (目前仅支持监控时序、计算平台时序数据)
@@ -3261,8 +3339,41 @@ class Strategy(AbstractConfig):
                 break
 
         # 3. 未找到配置的智能检测算法(AIOPS)，则直接返回
+        if save_algorithm and self.configure_saved_kpi_route(previous_strategy):
+            return False, intelligent_algorithm
+
         if not intelligent_algorithm:
             return False, ""
+
+        if not save_algorithm and previous_strategy and str(self.id) not in settings.AIOPS_KPI_STRICT_SDK_ROLLBACK_IDS:
+            # V1 metadata edits and history replay are not a new algorithm selection.
+            if any(
+                (getattr(q, "intelligent_detect", {}) or {}).get(BKFARA_RESOURCE) == KPI_BKM
+                for item in self.items
+                for q in item.query_configs
+            ):
+                return False, intelligent_algorithm
+            if any(
+                (getattr(q, "intelligent_detect", {}) or {}).get(BKFARA_RESOURCE) == KPI_BKM
+                for item in previous_strategy.items
+                for q in item.query_configs
+            ):
+                previous_strategy = None
+
+        if (
+            intelligent_algorithm == AlgorithmModel.AlgorithmChoices.IntelligentDetect
+            and algorithm_plan_id == KPI_STRICT_PLAN_ID
+        ):
+            if self._configure_strict_kpi_route(previous_strategy):
+                return False, intelligent_algorithm
+            # A pre-edited API payload must not fall through to generic SDK routing
+            # when this canary has no isolated query or valid previous route.
+            if str(self.id) in settings.AIOPS_KPI_STRICT_SDK_STRATEGY_IDS and any(
+                (getattr(q, "intelligent_detect", {}) or {}).get("use_sdk")
+                for item in self.items
+                for q in item.query_configs
+            ):
+                raise ValidationError(_("严格模式切换缺少可独立切换的查询或有效原路由"))
 
         # 4. 遍历每个监控项的查询配置，以判断数据来源并执行相应处理逻辑
         need_access = False
@@ -3275,6 +3386,203 @@ class Strategy(AbstractConfig):
                     item.time_delay = 60
 
         return need_access, intelligent_algorithm
+
+    def _isolated_kpi_components(self):
+        # SDK init and predict consume the first query. Never switch a query shared by two SDK algorithms.
+        if len(self.items) != 1:
+            return None
+        item = self.items[0]
+        algorithms = [a for a in item.algorithms if a.type in AlgorithmModel.AIOPS_ALGORITHMS]
+        if len(algorithms) != 1 or len(item.query_configs) != 1:
+            return None
+        algorithm, query = algorithms[0], item.query_configs[0]
+        if (
+            algorithm.type != AlgorithmModel.AlgorithmChoices.IntelligentDetect
+            or query.data_type_label != DataTypeLabel.TIME_SERIES
+            or query.data_source_label not in (DataSourceLabel.BK_MONITOR_COLLECTOR, DataSourceLabel.BK_DATA)
+            or not getattr(query, "result_table_id", None)
+        ):
+            return None
+        return item, algorithm, query
+
+    def configure_saved_kpi_route(self, previous_strategy, *, keep_deployment=False):
+        """Only explicit algorithm saves opt in; loading a strategy never selects a new deployment."""
+        if not settings.IS_ACCESS_BK_DATA or str(self.id) in settings.AIOPS_KPI_STRICT_SDK_ROLLBACK_IDS:
+            return False
+        components = self._isolated_kpi_components()
+        if not components:
+            for item in self.items:
+                for query in item.query_configs:
+                    if (getattr(query, "intelligent_detect", {}) or {}).get(BKFARA_RESOURCE) == KPI_BKM:
+                        query.intelligent_detect = {}
+            return False
+        item, algorithm, query = components
+        old_item = previous_strategy.items[0] if previous_strategy and len(previous_strategy.items) == 1 else None
+        old_query = old_item.query_configs[0] if old_item and len(old_item.query_configs) == 1 else None
+        old_algorithms = [a for a in old_item.algorithms if a.type == algorithm.type] if old_item else []
+        old_algorithm = old_algorithms[0] if len(old_algorithms) == 1 else None
+        old_config = old_algorithm.config if old_algorithm else {}
+        old_route = getattr(old_query, "intelligent_detect", {}) or {}
+        if keep_deployment and old_route.get(BKFARA_RESOURCE) != KPI_BKM:
+            # A query patch (including a copied route) is not an algorithm save.
+            if (getattr(query, "intelligent_detect", {}) or {}).get(BKFARA_RESOURCE) == KPI_BKM:
+                query.intelligent_detect = old_route.copy()
+            return False
+        if (
+            old_algorithm
+            and old_algorithm.instance is not None
+            and (is_strict_kpi(algorithm.type, algorithm.config) or is_strict_kpi(algorithm.type, old_config))
+        ):
+            algorithm.config = algorithm._merge_with_db_config(old_algorithm.instance)
+        if not is_strict_kpi(algorithm.type, algorithm.config):
+            requested_route = getattr(query, "intelligent_detect", {}) or {}
+            clear_stale_strict_model(algorithm.type, algorithm.config)
+            if requested_route.get(BKFARA_RESOURCE) == KPI_BKM or (
+                requested_route.get("use_sdk")
+                and (
+                    is_strict_kpi(algorithm.type, old_config)
+                    or requested_route.get("strict_mode")
+                    or requested_route.get(KPI_STRICT_LEGACY_ROUTE_KEY)
+                )
+            ):
+                # Drop the old strict target without forcing SDK on a replacement Flow plan.
+                query.intelligent_detect = (
+                    {"use_sdk": True, "status": SDKDetectStatus.PREPARING} if requested_route.get("use_sdk") else {}
+                )
+            return False
+
+        same_metric = old_query and all(
+            getattr(query, field, None) == getattr(old_query, field, None)
+            for field in ("data_source_label", "result_table_id", "metric_field")
+        )
+        snapshot = None
+        if same_metric and is_strict_kpi(algorithm.type, old_config):
+            snapshot = old_route.get(KPI_STRICT_LEGACY_ROUTE_KEY)
+            if not old_route.get("use_sdk") and old_route.get("data_flow_id"):
+                snapshot = {
+                    "intelligent_detect": old_route.copy(),
+                    "time_delay": old_item.time_delay,
+                    "service_name": old_config.get("service_name", "default"),
+                }
+        route = {"use_sdk": True, "strict_mode": True, BKFARA_RESOURCE: KPI_BKM, "status": SDKDetectStatus.PREPARING}
+        if snapshot:
+            route[KPI_STRICT_LEGACY_ROUTE_KEY] = snapshot
+        if (
+            same_metric
+            and is_strict_kpi(algorithm.type, old_config)
+            and old_route.get(BKFARA_RESOURCE) == KPI_BKM
+            and (keep_deployment or old_config.get("grey_to_bkfara") is True)
+            and old_item.target == item.target
+            and old_item.functions == item.functions
+            and old_item.expression == item.expression
+            and old_config.get("enable_week_compare", False) == algorithm.config.get("enable_week_compare", False)
+            and self._kpi_history_query(old_query) == self._kpi_history_query(query)
+        ):
+            route = {**route, **old_route}
+        else:
+            reset_bkm_preparation(route)
+        query.intelligent_detect = route
+        if not keep_deployment:
+            algorithm.config.update(grey_to_bkfara=True, service_name="strict")
+        item.time_delay = (old_item.time_delay if old_item else item.time_delay) if len(item.algorithms) > 1 else 60
+        item.persist_route_time_delay = True
+        return True
+
+    @staticmethod
+    def _kpi_history_query(query):
+        # Compare as persisted: the form may omit defaults and target expansion uses an unordered set of dimensions.
+        serializer = query.get_serializer_class(query.data_source_label, query.data_type_label)(data=query.to_dict())
+        serializer.is_valid(raise_exception=True)
+        config = {k: v for k, v in serializer.validated_data.items() if k not in ("id", "intelligent_detect")}
+        config["agg_dimension"] = sorted(config.get("agg_dimension") or [])
+        return config
+
+    def _configure_strict_kpi_route(self, previous_strategy):
+        components = self._isolated_kpi_components()
+        if not components:
+            return False
+        item, algorithm, query = components
+
+        previous_item = item
+        if previous_strategy:
+            if len(previous_strategy.items) != 1:
+                return False
+            previous_item = previous_strategy.items[0]
+            if len(previous_item.query_configs) != 1:
+                return False
+        previous_algorithm = next(
+            (
+                a
+                for a in previous_item.algorithms
+                if a.type == algorithm.type and a.config.get("plan_id") == KPI_STRICT_PLAN_ID
+            ),
+            None,
+        )
+        previous_query = previous_item.query_configs[0]
+        if previous_algorithm is None or (
+            getattr(previous_query, "result_table_id", None) != query.result_table_id
+            or getattr(previous_query, "metric_field", None) != getattr(query, "metric_field", None)
+        ):
+            return False
+        previous_route = getattr(previous_query, "intelligent_detect", {}) or {}
+        snapshot = previous_route.get(KPI_STRICT_LEGACY_ROUTE_KEY)
+        strategy_id = str(self.id)
+        if strategy_id in settings.AIOPS_KPI_STRICT_SDK_ROLLBACK_IDS:
+            if previous_route.get("use_sdk"):
+                if (
+                    not snapshot
+                    or not snapshot.get("intelligent_detect", {}).get("data_flow_id")
+                    or "time_delay" not in snapshot
+                ):
+                    raise ValidationError(_("严格模式试点缺少旧 Flow 配置，无法回退"))
+                query.intelligent_detect = {**snapshot["intelligent_detect"], "use_sdk": False}
+                item.time_delay = snapshot["time_delay"]
+                algorithm.config["service_name"] = snapshot.get("service_name", "default")
+            elif previous_route.get("data_flow_id"):
+                # A retried rollback must not initiate a second BKBase access.
+                query.intelligent_detect = previous_route.copy()
+                item.time_delay = previous_item.time_delay
+                algorithm.config["service_name"] = previous_algorithm.config.get("service_name", "default")
+            else:
+                return False
+            algorithm.persist_route_service_name = True
+            item.persist_route_time_delay = True
+            return True
+
+        migrated = (
+            previous_strategy
+            and previous_route.get("use_sdk")
+            and (snapshot or previous_route.get("strict_mode") is True)
+        )
+        if not migrated and strategy_id not in settings.AIOPS_KPI_STRICT_SDK_STRATEGY_IDS:
+            return False
+        if not previous_route.get("use_sdk") and previous_route.get("data_flow_id"):
+            snapshot = {
+                "intelligent_detect": previous_route.copy(),
+                "time_delay": previous_item.time_delay,
+                "service_name": previous_algorithm.config.get("service_name", "default"),
+            }
+        if not snapshot and not previous_route.get("use_sdk"):
+            return False
+
+        if migrated:
+            # An ordinary save may omit fields written by SDK preparation.
+            query.intelligent_detect = {"status": SDKDetectStatus.PREPARING, **previous_route, "strict_mode": True}
+        else:
+            query.intelligent_detect = {"use_sdk": True, "status": SDKDetectStatus.PREPARING, "strict_mode": True}
+            if snapshot:
+                query.intelligent_detect[KPI_STRICT_LEGACY_ROUTE_KEY] = snapshot
+        if len(item.algorithms) > 1:
+            item.time_delay = snapshot["time_delay"] if snapshot else previous_item.time_delay
+        else:
+            item.time_delay = 60
+        item.persist_route_time_delay = True
+        # The strict model is selected per call. Keep the stored service even for pre-edited requests.
+        if "service_name" in previous_algorithm.config:
+            algorithm.config["service_name"] = previous_algorithm.config["service_name"]
+        else:
+            algorithm.config.pop("service_name", None)
+        return True
 
     def check_aiops_query_config(
         self, query_config: QueryConfig, algorithm_name: str = None, algorithm_plan_id: int = None
@@ -3501,9 +3809,10 @@ class Strategy(AbstractConfig):
                 query_config.agg_dimension = list(agg_dimension | target_dimensions)
 
     def delete(self):
-        if id == 0:
+        if self.id == 0:
             return
 
+        StrategyModel.ensure_editable([self.id])
         StrategyModel.objects.filter(id=self.id).delete()
         RelationModel.objects.filter(strategy_id=self.id).delete()
         DetectModel.objects.filter(strategy_id=self.id).delete()
@@ -3514,12 +3823,14 @@ class Strategy(AbstractConfig):
         IssueConfig.delete(self.id)
 
     @classmethod
-    def delete_by_strategy_ids(cls, strategy_ids: list[int]):
+    def delete_by_strategy_ids(cls, strategy_ids: list[int], *, bcs_cleanup: bool = False):
         """
         批量删除策略
         """
         from bkmonitor.models.issue import StrategyIssueConfig
 
+        if not bcs_cleanup:
+            StrategyModel.ensure_editable(strategy_ids)
         histories = []
         for strategy_id in strategy_ids:
             histories.append(

@@ -28,15 +28,10 @@ import { type PropType, defineComponent } from 'vue';
 import { Alert, Button } from 'bkui-vue';
 import { useI18n } from 'vue-i18n';
 
-import {
-  CollectionMethodEnum,
-  collectionMethodLabels,
-  collectionTypeLabels,
-  formatCollectionTime,
-  processSelectorText,
-  scheduleLabels,
-} from '../../utils/collection';
+import { formatCollectionTime, scheduleLabels } from '../../utils/collection';
 import CollectionCrontab from './collection-crontab';
+import CollectionInlineLoading from './collection-inline-loading';
+import CollectionTargetProcess from './collection-target-process';
 
 import type { CollectionHost, CollectionPayload } from '../../types/collection';
 
@@ -72,14 +67,13 @@ export default defineComponent({
     const task = this.task;
     const schedule = task.schedule;
     const selector = task.process_selector;
-    const row = (label: string, value) => (
+    const row = (label: string, value, valueClass?: string) => (
       <div class='collection-config-row'>
         <dt>{this.t(label)}：</dt>
-        <dd>{value ?? '--'}</dd>
+        <dd class={valueClass}>{value ?? '--'}</dd>
       </div>
     );
     const time = (value: number) => formatCollectionTime(value, schedule.timezone);
-    const processTag = selector ? processSelectorText(selector, this.t) : '';
     return (
       <div class='collection-config-body'>
         <section>
@@ -94,9 +88,11 @@ export default defineComponent({
                   task.target_config.nodes.length
                 )}
                 ：
-                {this.hostLoading
-                  ? this.t('加载中...')
-                  : this.hosts.map(host => host.ip || host.ipv6 || `#${host.host_id}`).join('、')}
+                {this.hostLoading ? (
+                  <CollectionInlineLoading />
+                ) : (
+                  this.hosts.map(host => host.ip || host.ipv6 || `#${host.host_id}`).join('、')
+                )}
               </>
             )}
             {this.hostError && (
@@ -118,17 +114,17 @@ export default defineComponent({
         <section>
           <h3>{this.t('采集配置')}</h3>
           <dl>
-            {row('采集方式', collectionMethodLabels[task.collection_method])}
-            {row('采集类型', collectionTypeLabels[task.collection_type])}
+            {row('采集方式', task.collection_method)}
+            {row('采集类型', task.collection_type)}
             {task.collector_config.duration_sec !== undefined &&
               row('采集时长', `${task.collector_config.duration_sec}${this.t('秒')}`)}
-            {task.collection_method === CollectionMethodEnum.GOLANG && (
+            {task.collection_method === 'golang' && (
               <>
                 {row('采集地址', task.collector_config.ip_address)}
                 {row('端口', task.collector_config.port)}
               </>
             )}
-            {task.collection_method === CollectionMethodEnum.PERF && (
+            {task.collection_method === 'perf' && (
               <>
                 {row(
                   '采样频率',
@@ -137,16 +133,17 @@ export default defineComponent({
                 {row('栈展开方式', task.collector_config.stack_unwind)}
               </>
             )}
-            {task.collection_method !== CollectionMethodEnum.GOLANG &&
+            {task.collection_method !== 'golang' &&
               selector &&
               row(
                 '目标进程',
-                <span
-                  class='collection-config-tag'
-                  title={processTag}
-                >
-                  {processTag}
-                </span>
+                <CollectionTargetProcess
+                  hostLoading={this.hostLoading}
+                  hosts={this.hosts}
+                  selector={selector}
+                  tag
+                />,
+                'collection-config-process-value'
               )}
             {task.resource_guard_config.auto_stop_on_resource_pressure &&
               row(

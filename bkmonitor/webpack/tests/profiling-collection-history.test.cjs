@@ -19,6 +19,10 @@ function load(entry, external = {}) {
     });
     new Function('require', 'module', 'exports', outputText)(id => {
       if (id in external) return external[id];
+      // 采集历史复用任务服务，重试和终止均不应触发开通操作。
+      if (id === 'monitor-api/modules/apm_active_profiling') {
+        return { enableActiveCollection: () => { throw new Error('采集历史不应调用 enableActiveCollection'); } };
+      }
       // These tests exercise collection behavior, not the unrelated chart unit formatter.
       if (id === '../../rum-explore/utils') return { formatUnitValue: () => { throw new Error('Unexpected formatter call'); } };
       if (id.startsWith('.')) return read(path.resolve(path.dirname(file), `${id}.ts`));
@@ -106,7 +110,7 @@ test('结果链接和历史筛选能恢复，立即执行不能混入任务 ID',
   const detail = execution();
   const result = executionSelection(detail, detail.hosts[0]);
   const history = {
-    ips: ['192.0.2.1'], task_id: 7, task_name: '', process_names: ['worker'], process_pids: ['22'], schedule_types: [], status: 'failed',
+    collection_method: [], collection_type: [], ips: ['192.0.2.1'], task_id: 7, task_name: '', process_names: ['worker'], process_pids: ['22'], schedule_types: [], status: 'failed',
   };
   const restored = restoreCollectionQuery(JSON.parse(JSON.stringify({ tab: 'results', history, result })));
   // 历史存储里的单值字符串状态恢复后统一成数组
@@ -114,6 +118,18 @@ test('结果链接和历史筛选能恢复，立即执行不能混入任务 ID',
   // 非法状态值被丢弃，数组里的合法值保留
   assert.deepEqual(restoreCollectionQuery({ history: { ...history, status: 'legacy' } }).history.status, []);
   assert.deepEqual(restoreCollectionQuery({ history: { ...history, status: ['failed', 'legacy', 1] } }).history.status, ['failed']);
+  // 采集方式与采集类型同样只保留后端支持的取值
+  const withMethods = { ...history, collection_method: ['perf', 'legacy', 1], collection_type: ['go_cpu', 'legacy'] };
+  assert.deepEqual(restoreCollectionQuery({ history: withMethods }).history.collection_method, ['perf']);
+  assert.deepEqual(restoreCollectionQuery({ history: withMethods }).history.collection_type, ['go_cpu']);
+  // 前端筛选字段为单数，请求体按后端字段名复数下发
+  const { historyFiltersPayload } = load('utils/collection-history.ts');
+  const payload = historyFiltersPayload({ ...history, collection_method: ['perf'], collection_type: ['native_cpu'] });
+  assert.deepEqual(payload.collection_methods, ['perf']);
+  assert.deepEqual(payload.collection_types, ['native_cpu']);
+  assert.equal(payload.collection_method, undefined);
+  assert.equal(payload.collection_type, undefined);
+  assert.equal(payload.task_id, 7);
   // 任务 ID 与任务名互斥：按 ID 定位时丢弃名称关键词，非法 ID 退回按名称筛选
   assert.equal(restoreCollectionQuery({ history: { ...history, task_name: 'cpu' } }).history.task_name, '');
   assert.equal(restoreCollectionQuery({ history: { ...history, task_id: -1 } }).history.task_id, null);
@@ -231,14 +247,8 @@ test('详情状态排序支持正反向、搜索和恢复接口顺序，不修�
   } finally { scope.stop(); }
 });
 
-test('历史接入全局时间与手动刷新，新页链接保留业务和执行定位，创建后重置现场', async () => {
+async function withProfilingQuery(initial, verify) {
   const vue = require('../src/trace/node_modules/vue');
-  const { createQueryState } = load('utils/query.ts');
-  const initial = createQueryState('Asia/Shanghai');
-  initial.view.tab = 'collection';
-  initial.collection.tab = 'history';
-  initial.collection.history.task_name = 'old';
-  initial.timeRange = [1000, 2000];
   const route = vue.reactive({ path: '/profiling-explore', query: { profiling: JSON.stringify(initial) } });
   const opened = [];
   const originalWindow = global.window;
@@ -266,13 +276,30 @@ test('历史接入全局时间与手动刷新，新页链接保留业务和执�
     '@/store/modules/app': { useAppStore: () => ({ bizId: 2 }) },
     'bkui-vue': { Message: () => { throw new Error('Unexpected notification'); } },
     'monitor-common/utils/utils': { copyText: () => { throw new Error('Unexpected clipboard write'); } },
-    'monitor-api/modules/apm_meta': {}, 'monitor-api/modules/apm_profile': {}, 'monitor-api/modules/model': {},
+    'monitor-api/modules/apm_meta': {},
+    'monitor-api/modules/apm_profile': { listApplicationServices: async () => ({ normal: [], no_data: [] }) },
+    'monitor-api/modules/model': {},
   });
   const scope = vue.effectScope();
   try {
     const query = scope.run(useProfilingQuery);
     await query.initialize();
     await vue.nextTick();
+    await verify(query, opened, vue);
+  } finally {
+    scope.stop();
+    global.window = originalWindow;
+    global.location = originalLocation;
+  }
+}
+
+test('历史接入全局时间与手动刷新，新页保留执行定位，创建后清空筛选并保留手选时间', async () => {
+  const initial = load('utils/query.ts').createQueryState('Asia/Shanghai');
+  initial.view.tab = 'collection';
+  initial.collection.tab = 'history';
+  initial.collection.history.task_name = 'old';
+  initial.timeRange = [1000, 2000];
+  await withProfilingQuery(initial, async (query, opened, vue) => {
     assert.deepEqual(query.collectionRange.value, [1000, 2000]);
     const revision = query.collectionRevision.value;
     query.executeQuery();
@@ -292,31 +319,50 @@ test('历史接入全局时间与手动刷新，新页链接保留业务和执�
     assert.equal(query.state.value.collection.tab, 'results');
     query.collectionCreated();
     await vue.nextTick();
-    assert.deepEqual(query.state.value.timeRange, ['now-15m', 'now']);
+    assert.deepEqual(query.state.value.timeRange, [4000, 5000]);
     assert.equal(query.state.value.collection.tab, 'history');
     assert.equal(query.state.value.collection.history.task_name, '');
     assert.equal(query.state.value.collection.result, null);
-    assert.deepEqual(query.collectionRange.value, [3000, 9000]);
-  } finally {
-    scope.stop();
-    global.window = originalWindow;
-    global.location = originalLocation;
-  }
+    assert.deepEqual(query.collectionRange.value, [4000, 5000]);
+    await query.changeTab('application');
+    assert.deepEqual(query.state.value.timeRange, [4000, 5000]);
+  });
 });
 
-test('进程条件提交后保留候选标识，同 PID 的不同进程别名仍能分别展示', () => {
-  const { restoreProcessSelection, parseProcessSelection, processCandidateOptions } = load('utils/collection-history.ts');
-  const selected = [JSON.stringify(['process_pids', '22', 'worker:22']), JSON.stringify(['process_pids', '22', 'nginx:22'])];
-  const filters = parseProcessSelection(selected);
-  assert.deepEqual(filters, { process_names: [], process_pids: ['22'] });
-  assert.deepEqual(restoreProcessSelection(filters, selected), selected);
-  assert.deepEqual(restoreProcessSelection({ process_names: [], process_pids: [] }, selected), []);
-  const restored = restoreProcessSelection(filters, []);
-  const options = processCandidateOptions({ process_pids: [{ value: '22', alias: 'worker:22' }, { value: '22', alias: 'nginx:22' }] }, restored);
-  assert.equal(options.length, 2);
-  assert.equal(options[0].id, restored[0]);
-  assert.equal(options[0].name, 'PID: worker:22');
-  assert.notEqual(options[1].id, options[0].id);
+test('采集默认近 7 天，离开时恢复进入前的应用时间或保留采集页手动选择', async () => {
+  const initial = load('utils/query.ts').createQueryState('Asia/Shanghai');
+  await withProfilingQuery(initial, async query => {
+    assert.deepEqual(query.state.value.timeRange, ['now-15m', 'now']);
+    await query.changeTab('collection');
+    assert.deepEqual(query.state.value.timeRange, ['now-7d', 'now']);
+    query.collectionCreated();
+    assert.deepEqual(query.state.value.timeRange, ['now-7d', 'now']);
+    await query.changeTab('application');
+    assert.deepEqual(query.state.value.timeRange, ['now-15m', 'now']);
+
+    query.patch({ timeRange: [1000, 2000] });
+    await query.changeTab('collection');
+    assert.deepEqual(query.state.value.timeRange, ['now-7d', 'now']);
+    await query.changeTab('application');
+    assert.deepEqual(query.state.value.timeRange, [1000, 2000]);
+
+    await query.changeTab('collection');
+    query.patch({ timeRange: [4000, 5000] });
+    await query.changeTab('application');
+    assert.deepEqual(query.state.value.timeRange, [4000, 5000]);
+    assert.equal(query.error.value, '');
+  });
+});
+
+test('直接打开默认采集链接，没有应用时间快照时回到近 15 分钟', async () => {
+  const initial = load('utils/query.ts').createQueryState('Asia/Shanghai');
+  initial.view.tab = 'collection';
+  initial.timeRange = ['now-7d', 'now'];
+  await withProfilingQuery(initial, async query => {
+    await query.changeTab('application');
+    assert.deepEqual(query.state.value.timeRange, ['now-15m', 'now']);
+    assert.equal(query.error.value, '');
+  });
 });
 
 test('终止只提交本轮定位与主机集合，未知轮次不允许终止', async () => {

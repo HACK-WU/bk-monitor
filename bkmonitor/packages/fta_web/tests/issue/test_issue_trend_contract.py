@@ -32,27 +32,37 @@ def test_trend_query_sets_bucket_size_from_expanded_ids():
 
 
 def test_issue_list_renders_before_trend_is_loaded():
-    issues_service = (
-        BKMONITOR_ROOT / "webpack" / "src" / "trace" / "pages" / "alarm-center" / "services" / "issues-services.ts"
-    ).read_text()
-    alarm_table = (
-        BKMONITOR_ROOT / "webpack" / "src" / "trace" / "pages" / "alarm-center" / "composables" / "use-alarm-table.ts"
-    ).read_text()
-    issues_table = (
-        BKMONITOR_ROOT
-        / "webpack"
-        / "src"
-        / "trace"
-        / "pages"
-        / "alarm-center"
-        / "alarm-issues"
-        / "hooks"
-        / "use-issues-table.ts"
-    ).read_text()
+    center = BKMONITOR_ROOT / "webpack" / "src" / "trace" / "pages" / "alarm-center"
+    issues_service = (center / "services" / "issues-services.ts").read_text()
+    alarm_table = (center / "composables" / "use-alarm-table.ts").read_text()
+    alarm_center = (center / "alarm-center.tsx").read_text()
+    issues_table = (center / "alarm-issues" / "hooks" / "use-issues-table.ts").read_text()
+    enhancement = (center / "alarm-issues" / "composables" / "use-issues-table-enhancement.ts").read_text()
 
     list_method = issues_service.split("async getFilterTableList", 1)[1].split("async getIssueTrend", 1)[0]
     assert "issueTrend" not in list_method
-    assert alarm_table.index("data.value = res.data") < alarm_table.index("getIssueTrend")
-    assert alarm_table.index("loading.value = false") < alarm_table.index("getIssueTrend")
+    assert "show_trend: false" in list_method
+    # 告警中心由增强组件监听列表变化异步回填，通用表格只等待列表请求。
+    assert "getIssueTrend" not in alarm_table
+    assert alarm_table.index("data.value = res.data") < alarm_table.index("loading.value = false")
+    assert "useIssuesTableEnhancement({" in alarm_center
+    assert "data: data as Ref<IssueItem[]>" in alarm_center
+    assert "fetchTrendData(newData)" in enhancement.split("watch(data,", 1)[1].split("});", 1)[0]
+    assert "getIssueTrend(issues," in enhancement
+    assert "issue.trend = trendMap[issue.id]" in enhancement
+    # 独立 Issue 表格在解除列表加载态后再查趋势。
     assert issues_table.index("data.value = res.data") < issues_table.index("getIssueTrend")
     assert issues_table.index("loading.value = false") < issues_table.index("getIssueTrend")
+
+
+def test_trend_query_reuses_outer_authorization():
+    """第二次权限计算复用外层 handler 已解析的鉴权结果。
+
+    IssueAlertDateHistogramResultResource 无 RequestSerializer，入参原样透传给
+    AlertQueryHandler，parse_biz_item 命中 authorized_bizs 分支后不再做 O(全租户空间)
+    的鉴权计算（实测 1.6~2.1s/次）。
+    """
+    handler = (ISSUE_PACKAGE / "handlers" / "issue.py").read_text()
+
+    assert "authorized_bizs=self.authorized_bizs" in handler
+    assert "unauthorized_bizs=self.unauthorized_bizs" in handler

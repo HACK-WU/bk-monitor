@@ -48,11 +48,15 @@ from alarm_backends.service.access.data.filters import (
 from alarm_backends.service.access.data.fullers import TopoNodeFuller
 from alarm_backends.service.access.data.records import DataRecord, calculate_record_id, get_value_from_raw_data
 from alarm_backends.service.access.priority import PriorityChecker
+from alarm_backends.service.detect import acd_batch
 from alarm_backends.core.circuit_breaking.manager import AccessDataCircuitBreakingManager
+from api.unify_query.query_user import backend_query_batch
 from bkmonitor.utils.common_utils import count_md5, get_local_ip
 from bkmonitor.utils.consul import BKConsul
 from bkmonitor.utils.local import local
 from bkmonitor.utils.thread_backend import InheritParentThread
+from bkmonitor.strategy.strict_kpi import strict_kpi_access_delay
+from constants.common import DEFAULT_TENANT_ID
 from constants.data_source import DataSourceLabel, DataTypeLabel
 from constants.strategy import MULTI_METRIC_DATA_SOURCES
 from core.drf_resource import api
@@ -71,6 +75,9 @@ def _alarmd_v2_shadow_enabled() -> bool:
 
 
 class BaseAccessDataProcess(base.BaseAccessProcess):
+    acd_batches = False
+    acd_split = False
+
     def __init__(self, *args, sub_task_id: str = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.add_filter(RangeFilter())
@@ -223,16 +230,17 @@ class BaseAccessDataProcess(base.BaseAccessProcess):
             )
             raise Exception(msg)
 
-        pipeline = client.pipeline(transaction=False)
-        _offset = 0
-        while _offset < len(record_list):
-            chunk_records = record_list[_offset : _offset + 10000]
-            pipeline.lpush(output_key, *[json.dumps(record.data) for record in chunk_records])
-            _offset += 10000
-        # 避免监控周期大于默认key过期时间，引起数据丢失
         agg_interval = min(query_config["agg_interval"] for query_config in item.query_configs)
-        pipeline.expire(output_key, max([data_list_key.ttl, agg_interval * 5]))
-        pipeline.execute()
+        ttl = max(data_list_key.ttl, agg_interval * 5)
+        if self.acd_batches and data_list_key is key.DATA_LIST_KEY:
+            acd_batch.enqueue(client, output_key, record_list, ttl)
+        else:
+            pipeline = client.pipeline(transaction=False)
+            for offset in range(0, len(record_list), 10000):
+                chunk_records = record_list[offset : offset + 10000]
+                pipeline.lpush(output_key, *[json.dumps(record.data) for record in chunk_records])
+            pipeline.expire(output_key, ttl)
+            pipeline.execute()
         metrics.ACCESS_PROCESS_PUSH_DATA_COUNT.labels(strategy_id=metrics.TOTAL_TAG, type="data").inc(len(record_list))
 
         # 非批量任务，记录日志
@@ -430,15 +438,25 @@ class AccessDataProcess(BaseAccessDataProcess):
             return
 
         # 数据查询
+        strategy_tenant_id = DEFAULT_TENANT_ID
+        if settings.ENABLE_MULTI_TENANT_MODE:
+            # 同组策略共用一次查询。旧缓存或混部期间租户不一致时，省略可选执行账号。
+            strategy_tenants = {item.strategy.config.get("bk_tenant_id") for item in self.items}
+            strategy_tenant_id = strategy_tenants.pop() if len(strategy_tenants) == 1 else None
         local.strategy_id = ",".join([str(item.strategy.id) for item in self.items])
+        local.strategy_tenant_id = strategy_tenant_id
         try:
             points = self.query_data(now_timestamp)
-            if getattr(local, "strategy_id", None):
-                delattr(local, "strategy_id")
-        except Exception as e:
-            if getattr(local, "strategy_id", None):
-                delattr(local, "strategy_id")
-            raise e
+        finally:
+            for field in ("strategy_id", "strategy_tenant_id"):
+                if hasattr(local, field):
+                    delattr(local, field)
+
+        if acd_batch.enabled(self.items):
+            if self.items[0].query.is_partial:
+                raise ValueError("Cannot compare peers from a partial ACD query")
+            # The existing fan-out preserves adjacent equal timestamps only.
+            points.sort(key=lambda row: row.get("_time_") or row["time"])
 
         # 当点数大于阈值时，将数据拆分为多个批量任务
         point_total = len(points)
@@ -460,6 +478,7 @@ class AccessDataProcess(BaseAccessDataProcess):
                     redis_node=redis_node,
                 ).inc(point_total)
             if settings.ACCESS_DATA_BATCH_PROCESS_THRESHOLD > 0:
+                self.acd_split = acd_batch.enabled(self.items)
                 points = self.send_batch_data(points, settings.ACCESS_DATA_BATCH_PROCESS_SIZE)
 
         # 过滤重复数据并实例化
@@ -599,7 +618,10 @@ class AccessDataProcess(BaseAccessDataProcess):
                 until_timestamp = 0
 
         time_delay = settings.ACCESS_DATA_TIME_DELAY
-        if first_item.time_delay:
+        strict_delay = strict_kpi_access_delay(first_item.item_config)
+        if strict_delay is not None:
+            time_delay += strict_delay
+        elif first_item.time_delay:
             time_delay += first_item.time_delay
         elif (DataSourceLabel.BK_LOG_SEARCH, DataTypeLabel.LOG) in first_item.data_source_types:
             time_delay += 60
@@ -760,6 +782,8 @@ class AccessDataProcess(BaseAccessDataProcess):
         query_is_partial = bool(getattr(getattr(first_item, "query", None), "is_partial", False))
         value_record_ids = defaultdict(list)
 
+        self.acd_batches = acd_batch.enabled(self.items)
+        duplicate_peers = defaultdict(list)
         non_duplicate_records = []
 
         for record in reversed(points):
@@ -811,6 +835,9 @@ class AccessDataProcess(BaseAccessDataProcess):
             # 去重判断
             if dup_obj.is_duplicate_by_id(record_id, record_time):
                 duplicate_counts += 1
+                if self.acd_batches:
+                    duplicate_peers[record_time].append(record)
+                    continue
                 # 有优先级的策略，重复数据需要保留，后续再过滤
                 if have_priority:
                     point = DataRecord(self.items, record)
@@ -825,6 +852,13 @@ class AccessDataProcess(BaseAccessDataProcess):
                 # 只观察非重复数据
                 if point.time > max_data_time:
                     max_data_time = point.time
+
+        # A late partition needs its previously seen peers from the same query.
+        if duplicate_peers:
+            for row in acd_batch.restored_peers(self.items[0], non_duplicate_records, duplicate_peers):
+                peer = DataRecord(self.items, row)
+                peer.replaces_check_result = True
+                records.append(peer)
 
         # 批量添加非重复记录到去重缓存
         if non_duplicate_records:
@@ -1020,6 +1054,7 @@ class AccessDataProcess(BaseAccessDataProcess):
 
         return True
 
+    @backend_query_batch()
     def _detect_and_push_abnormal(self, records=None, output_client=None):
         """
         在 access 模块直接执行静态阈值检测，并推送异常数据。
@@ -1183,7 +1218,14 @@ class AccessDataProcess(BaseAccessDataProcess):
     def push(self, records: list = None, output_client=None):
         # 限制处理的时间点数量（在处理阶段限制，不影响查询）
         # 这样可以控制推送到下游 detect 模块的数据量
-        limited_records, last_time_point, discarded_times = self._limit_records_by_time_points(self.record_list)
+        candidates, rejected = self.record_list, set()
+        if self.acd_batches:
+            candidates, rejected = acd_batch.limit_size(candidates, self.strategy_group_key)
+        limited_records, last_time_point, discarded_times = self._limit_records_by_time_points(candidates)
+        if rejected:
+            discarded_times = (discarded_times or set()) | rejected
+            if not limited_records:
+                self.max_queried_data_time = 0
 
         # 清理被时间点限制丢弃的数据的去重缓存
         # 确保只有被处理的数据才会被标记为"已见过"
@@ -1209,10 +1251,10 @@ class AccessDataProcess(BaseAccessDataProcess):
                 f"cleaned duplicate cache for {len(discarded_times)} discarded time points"
             )
 
-        # 刷新去重缓存，将保留的数据写入 Redis
-        if dup_obj:
+        # 离群批次入队成功后再去重，避免失败重试时丢失分区。
+        if dup_obj and not self.acd_batches:
             dup_obj.refresh_cache()
-        else:
+        elif not dup_obj:
             # 异常情况：dup_obj 为 None 可能表示 filter_duplicates 未被调用
             logger.warning(
                 f"strategy_group_key({self.strategy_group_key}) "
@@ -1244,6 +1286,8 @@ class AccessDataProcess(BaseAccessDataProcess):
         else:
             # 走原有流程：推送到 Redis 队列，由 detect 异步任务处理
             super().push(records=prepared_records, output_client=output_client, prepared=True)
+            if self.acd_batches and dup_obj:
+                dup_obj.refresh_cache()
 
         if self.sub_task_id is None:
             # 主任务 需要额外做一些事情
@@ -1262,6 +1306,15 @@ class AccessDataProcess(BaseAccessDataProcess):
                 "count": len(self.record_list),
                 "last_checkpoint": 0,
             }
+
+            if self.acd_batches:
+                # Duplicate-only timestamps were already delivered. A limited batch still has an unsent suffix.
+                self.process_counts["acd_checkpoint"] = {
+                    "time": last_time_point
+                    or (max((r.time for r in self.record_list), default=0) if rejected else self.max_queried_data_time),
+                    "complete": not last_time_point,
+                    "oversized": bool(rejected),
+                }
 
     def process(self):
         start_time = time.time()
@@ -1448,6 +1501,14 @@ class AccessDataProcess(BaseAccessDataProcess):
                     f"strategy({item.strategy.strategy_id}), item({item.id}), "
                     f"push dimension records({push_noise_count})."
                 )
+
+        if self.acd_split:
+            # The first batch now contains the oldest timestamps only. Never cross a missing receipt.
+            stamp = acd_batch.contiguous_checkpoint(batch_results, self.batch_timestamp, self.batch_count)
+            if stamp:
+                checkpoint = Checkpoint(self.strategy_group_key)
+                checkpoint.set(max(checkpoint.get(), stamp))
+            return
 
         # 总推送数量
         if total_push_count:

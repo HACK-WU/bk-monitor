@@ -22,6 +22,11 @@ the project delivered to anyone in the future.
 # 创建bkdata data_id 特性开关
 FEATURE_BKDATA_DATAID = "feature_bkdata_dataid"
 
+# 按业务 V4 数据链路开关
+FEATURE_LOG_V4_DATA_LINK = "log_v4_data_link"
+# V4 数据同步方式全局开关：开启后展示数据加工入口，并停止 V3 Data ID 自动注册
+FEATURE_BKBASE_V4_DATA_SYNC = "bkbase_v4_data_sync"
+
 # 是否开启ITSM特性开关
 FEATURE_COLLECTOR_ITSM = "collect_itsm"
 ITSM_SERVICE_ID = "itsm_service_id"
@@ -60,12 +65,7 @@ LOG_DESENSITIZE = "log_desensitize"
 # AI 助手
 AI_ASSISTANT = "ai_assistant"
 
-# 日志聚类小型化配置
-# {
-#   "predict_cluster": {
-#     "default": "http://log_cluster_server:8080/api"
-#   }
-# }
+# 日志聚类小型化开关
 MINI_CLUSTERING_CONFIG = "mini_clustering_config"
 
 # 场景化检索按业务灰度开关
@@ -76,3 +76,6 @@ NODEMAN_V3_COLLECTOR = "nodeman_v3_collector"
 
 # __ext_json 动态解析层级按业务灰度开关
 EXT_JSON_EXPAND_DEPTH = "ext_json_expand_depth"
+
+# Doris 物理表直查按业务灰度开关
+DORIS_DIRECT_QUERY = "doris_direct_query"

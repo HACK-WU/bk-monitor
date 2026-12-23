@@ -2230,16 +2230,20 @@ class LogSearchTimeSeriesDataSource(BaseBkMonitorLogDataSource):
         return "bklog"
 
     def _get_unify_query_table_suffix(self) -> str:
-        suffix: str = ""
-        for cond in self._get_conditions().get("field_list", []):
-            field_name: str = cond.get("field_name", "")
-            if field_name.startswith("__dist"):
-                suffix = "_clustered"
-                pass
+        condition_fields: set[str] = {
+            cond.get("field_name", "") for cond in self._get_conditions().get("field_list", [])
+        }
+        if any(field.startswith("__dist") for field in condition_fields) or "__dist_05" in (self.query_string or ""):
+            return "_clustered"
 
-        if "__dist_05" in (self.query_string or ""):
-            suffix = "_clustered"
-        return suffix
+        # 日志聚类小型化以 signature 为签名字段，仅在已注册聚类路由时改查聚类表，避免误伤同名业务字段。
+        if (
+            self.index_set_id
+            and LOG_CLUSTERING_SIGNATURE_FIELD in condition_fields | set(self.group_by)
+            and has_log_clustered_route(str(self.index_set_id))
+        ):
+            return "_clustered"
+        return ""
 
     def _get_unify_query_table(self) -> str:
         """获取 unify-query 查询表名
@@ -2638,8 +2642,10 @@ class BkApmTraceDataSource(BaseBkMonitorLogDataSource):
             # 如果 attributes 为 {}，UnifyQuery 将不会返回该字段，而在 Trace 场景，部分 object 字段是必需的，
             # 例如 attributes、resource、status，下面逻辑将对上述情况，对标准字段进行补全。
             if self.select:
-                # 指定某些字段进行返回，仅需确保这些字段存在。
-                select_object_fields: set[str] = set(self.select) & self.OBJECT_FIELDS
+                # 指定字段（含对象子键）返回时，确保对应对象根字段存在。
+                select_object_fields: set[str] = {
+                    field.split(self.OBJECT_FIELD_SEPERATOR, 1)[0] for field in self.select
+                } & self.OBJECT_FIELDS
             else:
                 # 如果没有指定 select，则需根据数据类型（Span or 预计算），确保返回的对象字段存在。
                 is_span: bool = OtlpKey.SPAN_ID in processed_record
@@ -2727,7 +2733,8 @@ class BkApmTraceDataSource(BaseBkMonitorLogDataSource):
         self, start_time: int = None, end_time: int = None, limit: int = None, offset: int = None, *args, **kwargs
     ) -> tuple[list, int]:
         start_time, end_time = self._process_time_range(start_time, end_time)
-        return super().query_log(start_time, end_time, limit, offset, *args, **kwargs)
+        result, total = super().query_log(start_time, end_time, limit, offset, *args, **kwargs)
+        return self.process_unify_query_log(result), total
 
 
 class BkApmTraceTimeSeriesDataSource(BkApmTraceDataSource):
@@ -2790,7 +2797,7 @@ class CustomEventDataSource(BkMonitorLogDataSource):
         return super().switch_unify_query(bk_biz_id)
 
     def _get_unify_query_table(self) -> str:
-        if self.table in self.INNER_TABLE:
+        if self.table in self.INNER_TABLE or self.table.endswith(".__default__"):
             return self.table
         return super()._get_unify_query_table()
 
@@ -3100,6 +3107,22 @@ class BkRumDataSource(BkApmTraceDataSource):
 class BkRumTimeSeriesDataSource(BkRumDataSource):
     data_source_label = DataSourceLabel.BK_RUM
     data_type_label = DataTypeLabel.TIME_SERIES
+
+
+LOG_CLUSTERING_SIGNATURE_FIELD = "signature"
+
+
+@lru_cache_with_ttl(ttl=60)
+def has_log_clustered_route(index_set_id: str) -> bool:
+    """索引集是否已注册聚类结果路由，日志聚类小型化通过该路由查询 signature。索引集 ID 全局唯一，无需区分租户。"""
+    from metadata.models import ResultTable
+
+    return ResultTable.objects.filter(
+        table_id__startswith=f"bklog_index_set_{index_set_id}_",
+        data_label=f"bklog_index_set_{index_set_id}_clustered",
+        is_deleted=False,
+        is_enable=True,
+    ).exists()
 
 
 @lru_cache_with_ttl(ttl=120)

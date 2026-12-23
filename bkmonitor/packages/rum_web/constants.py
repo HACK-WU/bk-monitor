@@ -63,31 +63,6 @@ ASYNC_COLUMN_API_FAIL_RATE = "api_fail_rate"
 ASYNC_COLUMN_CHOICES = [ASYNC_COLUMN_LCP_P75, ASYNC_COLUMN_JS_ERROR_RATE, ASYNC_COLUMN_API_FAIL_RATE]
 
 
-class DefaultSetupConfig:
-    """RUM 创建应用默认配置"""
-
-    DEFAULT_ES_RETENTION_DAYS = 7
-    DEFAULT_ES_NUMBER_OF_REPLICAS = 1
-    DEFAULT_ES_RETENTION_DAYS_MAX = 7
-    DEFAULT_ES_NUMBER_OF_REPLICAS_MAX = 3
-    PRIVATE_ES_RETENTION_DAYS_MAX = 30
-    PRIVATE_ES_NUMBER_OF_REPLICAS_MAX = 10
-
-
-class BizConfigKey:
-    """业务级配置键名"""
-
-    DEFAULT_ES_RETENTION_DAYS_MAX = "default_es_retention_days_max"
-    PRIVATE_ES_RETENTION_DAYS_MAX = "private_es_retention_days_max"
-    DEFAULT_ES_NUMBER_OF_REPLICAS_MAX = "default_es_number_of_replicas_max"
-    PRIVATE_ES_NUMBER_OF_REPLICAS_MAX = "private_es_number_of_replicas_max"
-
-
-RUM_WEB_CLIENT_CHOICES = [
-    "web",
-]
-
-
 class CalculationMethod:
     # 健康度
     APDEX = "apdex"
@@ -216,8 +191,6 @@ RUM_SEARCH_PAGE_GROUPS: dict[str, list[dict]] = {
                 "resource.user_agent.os.name",
                 "virtual.browser",
                 "virtual.viewport",
-                "attributes.browser.viewport.width",
-                "attributes.browser.viewport.height",
             ],
         },
         {
@@ -250,6 +223,19 @@ RUM_SEARCH_PAGE_GROUPS: dict[str, list[dict]] = {
                 "attributes.http.response.status_code",
                 "attributes.resource.size",
                 "attributes.resource.protocol",
+            ],
+        },
+        {
+            "name": "WEBSOCKET",
+            "alias": "WebSocket",
+            "supported_span_types": [RumSpanType.WEBSOCKET.value],
+            "field_names": [
+                "attributes.websocket.phase",
+                "attributes.websocket.connection.id",
+                "attributes.websocket.error.phase",
+                "attributes.websocket.close.code",
+                "attributes.websocket.close.was_clean",
+                "attributes.websocket.close.reason",
             ],
         },
         {
@@ -316,6 +302,13 @@ for _mode, _spec in (("view", ViewSpec), ("session", SessionSpec)):
                 for field in _spec.fields()
                 if field.field_name.startswith("attributes.view.")
                 or field.field_name in {"enter_url_template", "exit_url_template"}
+            ],
+        },
+        {
+            "name": "TIMING",
+            "alias": _("页面时序"),
+            "field_names": [
+                field.field_name for field in _spec.fields() if field.field_name.startswith("attributes.timing.")
             ],
         },
         {

@@ -38,6 +38,7 @@ from bkmonitor.utils import consul
 from bkmonitor.utils.k8s_metric import get_built_in_k8s_events, get_built_in_k8s_metrics
 from bkmonitor.utils.request import get_app_code_by_request, get_request, get_request_tenant_id
 from bkmonitor.utils.serializers import TenantIdField
+from bkmonitor.utils.user import single_tenant_backend_username
 from constants.common import DEFAULT_TENANT_ID
 from constants.data_source import DATA_LINK_V4_VERSION_NAME
 from core.drf_resource import Resource, api
@@ -81,13 +82,14 @@ from metadata.service.result_table_storage_status import (
     MIN_BATCH_TOTAL_TIMEOUT,
     ResultTableStorageStatusBatchService,
 )
-from metadata.task.bcs import refresh_dataid_resource
 from metadata.utils.bcs import get_bcs_dataids
 from metadata.utils.bkbase import sync_bkbase_result_table_meta
 from metadata.utils.data_link import get_record_rule_metrics_by_biz_id
 from metadata.utils.es_tools import get_client
 
 logger = logging.getLogger("metadata")
+
+_MANAGED_DATA_SOURCE_NAMESPACES = (BKBASE_NAMESPACE_BK_MONITOR, BKBASE_NAMESPACE_BK_LOG)
 
 
 class FieldSerializer(serializers.Serializer):
@@ -133,7 +135,6 @@ class CreateDataIDResource(Resource):
             required=False,
             label="数据源创建来源",
             choices=[DataIdCreatedFromSystem.BKGSE.value, DataIdCreatedFromSystem.BKDATA.value],
-            default=DataIdCreatedFromSystem.BKGSE.value,
         )
 
     def perform_request(self, validated_request_data):
@@ -392,6 +393,11 @@ class ListResultTableResource(Resource):
         return result_list
 
 
+class ClusteringSourceRevisionSerializer(serializers.Serializer):
+    data_id = serializers.IntegerField(min_value=1)
+    revision = serializers.CharField()
+
+
 class ModifyResultTableResource(Resource):
     """修改结果表"""
 
@@ -399,6 +405,7 @@ class ModifyResultTableResource(Resource):
         bk_tenant_id = TenantIdField(label="租户ID")
         table_id = serializers.CharField(required=True, label="结果表ID")
         operator = serializers.CharField(required=True, label="操作者")
+        clustering_source = ClusteringSourceRevisionSerializer(required=False)
         bk_biz_id_alias = serializers.CharField(required=False, label="过滤条件业务ID别名")
         field_list = FieldSerializer(many=True, required=False, label="字段列表", default=None)
         query_alias_settings = QueryAliasSettingSerializer(
@@ -474,7 +481,13 @@ class ModifyResultTableResource(Resource):
         """修改结果表信息"""
         try:
             result_table = models.ResultTable.objects.get(table_id=table_id, bk_tenant_id=bk_tenant_id)
-            result_table.modify(**validated_request_data)
+            clustering_source = validated_request_data.pop("clustering_source", None)
+            if clustering_source is None:
+                result_table.modify(**validated_request_data)
+            else:
+                from metadata.resources.log_clustering import resave_clustering_source
+
+                resave_clustering_source(result_table, clustering_source, validated_request_data)
         except RetryError as e:
             logger.error(
                 "ModifyResultTableResource: modify table failed,table_id->[%s],error->[%s]", table_id, e.__cause__
@@ -533,8 +546,15 @@ class ModifyResultTableResource(Resource):
             bk_tenant_id=bk_tenant_id,
             origin_table_id=result_table.table_id,
         ).values_list("table_id", flat=True)
-        virtual_table_ids = sorted(set(chain(es_virtual_table_ids, doris_virtual_table_ids)))
-        table_ids = [result_table.table_id, *virtual_table_ids]
+        virtual_table_ids = set(chain(es_virtual_table_ids, doris_virtual_table_ids))
+        # 默认回写时 clustered 直接引用源表。已交给聚类异步发布的路由不能再同步等待 BMW。
+        if result_table.is_enable and any(t.endswith("_clustered.__default__") for t in virtual_table_ids):
+            for sink in models.LogClusteringSinkConfig.objects.filter(
+                bk_tenant_id=bk_tenant_id, table_id=result_table.table_id, attached=True
+            ):
+                if sink.result.get("mode") != "append":
+                    virtual_table_ids.discard(f"bklog_index_set_{sink.binding['index_id']}_clustered.__default__")
+        table_ids = [result_table.table_id, *sorted(virtual_table_ids)]
 
         logger.info(
             "ModifyResultTableResource: result table modified, now push routes for table_ids->[%s]",
@@ -648,16 +668,19 @@ class CreateDownSampleDataFlowResource(Resource):
 
 
 class ApplyDataSourceResource(Resource):
-    """将已有数据源的 DataSource 资源下发到指定 namespace。"""
+    """将已有数据源的 DataId 下发到目标项目。"""
 
     class RequestSerializer(serializers.Serializer):
         bk_tenant_id = TenantIdField(label="租户ID")
         bk_data_id = serializers.IntegerField(required=True, min_value=1, label="数据源ID")
         target_namespace = serializers.CharField(required=True, max_length=64, label="目标命名空间")
+        bk_biz_id = serializers.IntegerField(required=False, min_value=1, label="目标项目所属业务ID")
+        alias = serializers.CharField(required=False, min_length=2, max_length=100, label="目标数据源别名")
+        description = serializers.CharField(required=False, allow_blank=True, max_length=256, label="目标数据源描述")
 
         def validate_target_namespace(self, value):
-            if value in (BKBASE_NAMESPACE_BK_MONITOR, BKBASE_NAMESPACE_BK_LOG):
-                raise serializers.ValidationError(_("独立 DataSource 不允许下发到受管命名空间 bkmonitor、bklog"))
+            if value in _MANAGED_DATA_SOURCE_NAMESPACES:
+                raise serializers.ValidationError(_("共享 DataId 不允许下发到受管命名空间 bkmonitor、bklog"))
             return value
 
     def perform_request(self, request_data):
@@ -667,7 +690,29 @@ class ApplyDataSourceResource(Resource):
             )
         except models.DataSource.DoesNotExist:
             raise ValueError(_("数据源不存在，请确认后重试"))
-        return data_source.apply_to_namespace(target_namespace=request_data["target_namespace"])
+        return data_source.apply_to_namespace(
+            target_namespace=request_data["target_namespace"],
+            bk_biz_id=request_data.get("bk_biz_id"),
+            alias=request_data.get("alias"),
+            description=request_data.get("description"),
+        )
+
+
+class ListDataSourceNamespacesResource(Resource):
+    """查询数据源在当前租户下的命名空间登记。"""
+
+    class RequestSerializer(serializers.Serializer):
+        bk_tenant_id = TenantIdField(label="租户ID")
+        bk_data_id = serializers.IntegerField(min_value=1, label="数据源ID")
+        include_builtin = serializers.BooleanField(default=False, label="包含内置命名空间")
+
+    def perform_request(self, request_data):
+        configs = models.DataIdConfig.objects.filter(
+            bk_tenant_id=request_data["bk_tenant_id"], bk_data_id=request_data["bk_data_id"]
+        )
+        if not request_data["include_builtin"]:
+            configs = configs.exclude(namespace__in=_MANAGED_DATA_SOURCE_NAMESPACES)
+        return list(configs.order_by("namespace", "name").values("namespace", "name", "status"))
 
 
 class QueryDataSourceResource(Resource):
@@ -2262,6 +2307,8 @@ class RegisterBCSClusterResource(Resource):
         bk_env = serializers.CharField(required=False, default="", label="配置来源标签")
 
     def perform_request(self, validated_request_data):
+        from metadata.task.bcs import refresh_dataid_resource
+
         # 注册集群
         cluster = BCSClusterInfo.register_cluster(**validated_request_data)
         cluster.init_resource()
@@ -2948,7 +2995,9 @@ class KafkaTailResource(Resource):
                 result = self._consume_with_gse_config_by_bk_data_id(bk_data_id, size)
                 result.reverse()
                 return result
-            dsrt = models.DataSourceResultTable.objects.filter(bk_tenant_id=bk_tenant_id, bk_data_id=bk_data_id).first()
+            dsrt = models.DataSourceResultTable.get_primary_relations(
+                bk_tenant_id=bk_tenant_id, bk_data_id=bk_data_id
+            ).first()
             if dsrt:
                 result_table = models.ResultTable.objects.get(bk_tenant_id=bk_tenant_id, table_id=dsrt.table_id)
         else:
@@ -3240,7 +3289,7 @@ class KafkaTailResource(Resource):
         """
         route_params = {
             "condition": {"channel_id": bk_data_id, "plat_name": config.DEFAULT_GSE_API_PLAT_NAME},
-            "operation": {"operator_name": settings.COMMON_USERNAME},
+            "operation": {"operator_name": single_tenant_backend_username(settings.COMMON_USERNAME)},
         }
 
         route_info_list = api.gse.query_route(**route_params)
@@ -3264,7 +3313,7 @@ class KafkaTailResource(Resource):
                 "stream_to_id": stream_to_id,
                 "plat_name": config.DEFAULT_GSE_API_PLAT_NAME,
             },
-            "operation": {"operator_name": settings.COMMON_USERNAME},
+            "operation": {"operator_name": single_tenant_backend_username(settings.COMMON_USERNAME)},
         }
 
         kafka_config_list = api.gse.query_stream_to(**kafka_params)
@@ -3475,9 +3524,11 @@ class NotifyEsDataLinkAdaptNano(Resource):
         if table_id:
             pass
         elif bk_data_id:
-            table_id = models.DataSourceResultTable.objects.get(
-                bk_data_id=bk_data_id, bk_tenant_id=bk_tenant_id
-            ).table_id
+            table_id = (
+                models.DataSourceResultTable.get_primary_relations(bk_data_id=bk_data_id, bk_tenant_id=bk_tenant_id)
+                .get()
+                .table_id
+            )
 
         logger.info("NotifyEsDataLinkAdaptNano: table_id->[%s] changes to date_nanos,will adapt metadata", table_id)
 
@@ -3611,6 +3662,7 @@ class SyncBkBaseRtMetaByBizIdResource(Resource):
     """
 
     class RequestSerializer(PageSerializer):
+        bk_tenant_id = TenantIdField(label="租户ID", allow_blank=True)
         bk_biz_id = serializers.CharField(label="业务ID")
 
     def perform_request(self, validated_request_data):
@@ -3619,8 +3671,18 @@ class SyncBkBaseRtMetaByBizIdResource(Resource):
         # 同步指定存储类型的数据
         storages = settings.SYNC_BKBASE_META_SUPPORTED_STORAGE_TYPES
         logger.info("SyncBkBaseRtMetaByBizIdResource: start sync bkbase meta for biz_id->[%s]", bk_biz_id)
-        bkbase_rt_meta_list = api.bkdata.bulk_list_result_table(bk_biz_id=[bk_biz_id], storages=storages)
-        sync_bkbase_result_table_meta(round_iter=0, bkbase_rt_meta_list=bkbase_rt_meta_list, biz_id_list=[bk_biz_id])
+        tenant = DEFAULT_TENANT_ID
+        if settings.ENABLE_BKBASE_RESULT_TABLE_V4:
+            tenant = (
+                validated_request_data.get("bk_tenant_id")
+                or models.Space.objects.get(space_type_id=SpaceTypes.BKCC.value, space_id=bk_biz_id).bk_tenant_id
+            )
+        bkbase_rt_meta_list = api.bkdata.bulk_list_result_table(
+            bk_tenant_id=tenant, bk_biz_id=[bk_biz_id], storages=storages
+        )
+        sync_bkbase_result_table_meta(
+            round_iter=0, bkbase_rt_meta_list=bkbase_rt_meta_list, biz_id_list=[bk_biz_id], bk_tenant_id=tenant
+        )
         logger.info("SyncBkBaseRtMetaByBizIdResource: end sync bkbase meta for biz_id->[%s]", bk_biz_id)
 
 

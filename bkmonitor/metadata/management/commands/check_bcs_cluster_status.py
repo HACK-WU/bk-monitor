@@ -60,6 +60,7 @@ from metadata.models.storage import (
 from metadata.models.vm.record import AccessVMRecord
 from metadata.utils import consul_tools, hash_util
 from bkmonitor.utils.tenant import set_local_tenant_id
+from bkmonitor.utils.user import single_tenant_backend_username
 
 
 def recode_final_result(fun):
@@ -2120,7 +2121,7 @@ class Command(BaseCommand):
             # 检查 DataSourceResultTable
             for data_id, datasource in self.data_sources.items():
                 try:
-                    ds_rt = DataSourceResultTable.objects.filter(
+                    ds_rt = DataSourceResultTable.get_primary_relations(
                         bk_data_id=data_id, bk_tenant_id=self.bk_tenant_id
                     ).first()
 
@@ -2227,7 +2228,7 @@ class Command(BaseCommand):
 
             for data_id, data_source in self.data_sources.items():
                 try:
-                    ds_rt = DataSourceResultTable.objects.filter(
+                    ds_rt = DataSourceResultTable.get_primary_relations(
                         bk_data_id=data_id, bk_tenant_id=self.bk_tenant_id
                     ).first()
 
@@ -2384,7 +2385,7 @@ class Command(BaseCommand):
             # 检查ESStorage配置
             for data_id, data_source in self.data_sources.items():
                 try:
-                    ds_rt = DataSourceResultTable.objects.filter(
+                    ds_rt = DataSourceResultTable.get_primary_relations(
                         bk_data_id=data_id, bk_tenant_id=self.bk_tenant_id
                     ).first()
 
@@ -2597,7 +2598,7 @@ class Command(BaseCommand):
                 # 为每个数据源独立处理，遵循循环内异常隔离原则
                 try:
                     # 1. 检查DataSourceResultTable关联
-                    ds_rt = DataSourceResultTable.objects.filter(
+                    ds_rt = DataSourceResultTable.get_primary_relations(
                         bk_data_id=data_id, bk_tenant_id=self.bk_tenant_id
                     ).first()
 
@@ -2968,7 +2969,7 @@ class Command(BaseCommand):
             data_ids = list(self.data_sources.keys())
             any_v4_enabled = ResultTableOption.objects.filter(
                 bk_tenant_id=self.bk_tenant_id,
-                table_id__in=DataSourceResultTable.objects.filter(
+                table_id__in=DataSourceResultTable.get_primary_relations(
                     bk_data_id__in=data_ids, bk_tenant_id=self.bk_tenant_id
                 ).values_list("table_id", flat=True),
                 name=ResultTableOption.OPTION_ENABLE_V4_LOG_DATA_LINK,
@@ -2992,7 +2993,7 @@ class Command(BaseCommand):
             for data_id, datasource in self.data_sources.items():
                 try:
                     # 获取数据源关联的结果表
-                    dsrt = DataSourceResultTable.objects.filter(
+                    dsrt = DataSourceResultTable.get_primary_relations(
                         bk_data_id=data_id, bk_tenant_id=self.bk_tenant_id
                     ).last()
 
@@ -3280,7 +3281,7 @@ class Command(BaseCommand):
                 try:
                     params = {
                         "condition": {"plat_name": config.DEFAULT_GSE_API_PLAT_NAME, "channel_id": data_id},
-                        "operation": {"operator_name": settings.COMMON_USERNAME},
+                        "operation": {"operator_name": single_tenant_backend_username(settings.COMMON_USERNAME)},
                     }
                     details.update({"gse_route_query_params": params})
                     route_config = api.gse.query_route(**params)

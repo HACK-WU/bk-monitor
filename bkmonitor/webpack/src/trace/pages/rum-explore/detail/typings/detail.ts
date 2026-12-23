@@ -23,7 +23,7 @@
  * CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
-import type { RumRatingType } from '../../typings/enum';
+import type { RumModeType, RumRatingType } from '../../typings/enum';
 import type { RumSectionType } from './enum';
 
 /** 详情抽屉打开时由列表侧传入的上下文 */
@@ -36,6 +36,11 @@ export interface IRumDetailContext {
   span_type: string;
   /** 秒级开始时间 */
   start_time: number;
+  /**
+   * 嵌套抽屉的查询层级：顶部 Session / View 入口跳转时显式指定，
+   * 缺省按 Span 处理（链路上下文里的其他 Span 与 View 卡片都以 span 层取数）。
+   */
+  mode?: RumModeType;
 }
 
 /**
@@ -119,12 +124,22 @@ export interface IRumRecordDetail {
 export type IRumSummaryCardsData = Record<string, Record<string, unknown>>;
 
 export interface IRumWaterfallData {
+  /** 阶段分组，沿用原 phases 顺序；连续未命名的阶段单独成组并省略 alias */
+  groups: IRumWaterfallGroup[];
   markers?: IRumWaterfallMarker[];
   milestones?: IRumWaterfallMilestone[];
-  phases: IRumWaterfallPhase[];
+  /** 资源传输信息（资源详情请求时序右侧面板），字段别名与单位取自 view_config */
+  resource_transfer?: IRumDetailItem[];
   /** 总耗时，缺失时由各阶段推导 */
   total_duration?: number;
   unit: string;
+}
+
+/** 瀑布图的一个阶段分组，同一时间起点、共用父级 unit */
+export interface IRumWaterfallGroup {
+  /** 组名，省略时不渲染组标题 */
+  alias?: string;
+  phases: IRumWaterfallPhase[];
 }
 
 /** 瀑布图上的时间点标记（如 TTFB / FCP / LCP） */

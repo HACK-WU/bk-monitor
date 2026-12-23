@@ -15,11 +15,13 @@ from django.utils.translation import gettext as _
 from bk_monitor_base.infras import third_party_api as api
 from bk_monitor_base.infras.constant import DEFAULT_TENANT_ID, DEFAULT_USERNAME
 from bk_monitor_base.infras.third_party_api.errors import BkApiError
+from bk_monitor_base.infras.third_party_api.user.api import single_tenant_backend_username
 from bk_monitor_base.metadata import config
 from bk_monitor_base.metadata.config import settings
 from bk_monitor_base.metadata.constants.data_source import DATA_LINK_V3_VERSION_NAME, DATA_LINK_V4_VERSION_NAME
 from bk_monitor_base.metadata.models.data_link.constants import BKBASE_NAMESPACE_BK_LOG, BKBASE_NAMESPACE_BK_MONITOR
 from bk_monitor_base.metadata.models.space.constants import (
+    ENABLE_V4_DATALINK_ETL_CONFIGS,
     LOG_EVENT_ETL_CONFIGS,
     SPACE_UID_HYPHEN,
     SYSTEM_BASE_DATA_ETL_CONFIGS,
@@ -517,7 +519,7 @@ class DataSource(models.Model):
         is_platform_data_id=False,
         authorized_spaces=None,
         space_uid=None,
-        created_from=DataIdCreatedFromSystem.BKGSE.value,
+        created_from: str | None = None,
         bk_biz_id: int | None = None,
         bcs_cluster_id=None,
     ):
@@ -595,20 +597,23 @@ class DataSource(models.Model):
             )
             raise ValueError(_("缺少数据源MQ集群信息，请联系管理员协助处理"))
 
-        if bk_data_id is None and settings.metadata.is_assign_dataid_by_gse:
-            # 如果由GSE来分配DataID的话，那么从GSE获取data_id，而不是走数据库的自增id
-            # 现阶段仅支持指标的数据，因为现阶段指标的数据都为单指标单表
-            # 添加过滤条件，只接入单指标单表时序数据到V4链路
-            from bk_monitor_base.metadata.models.space.constants import ENABLE_V4_DATALINK_ETL_CONFIGS
-
-            # 开启V4链路后，特定etl_config的data_id均从计算平台获取
-            enabled_custom_event_v4 = (
+        allocate_data_id = bk_data_id is None and settings.metadata.is_assign_dataid_by_gse
+        # 指定已有 DataID 或使用数据库自增时不会自动注册 BKBase。
+        if created_from is None:
+            use_v4 = settings.metadata.enable_v2_vm_data_link and etl_config in ENABLE_V4_DATALINK_ETL_CONFIGS
+            if (
                 etl_config == EtlConfigs.BK_STANDARD_V2_EVENT.value
                 and settings.metadata.enable_v4_event_group_data_link
+            ):
+                use_v4 = True
+            created_from = (
+                DataIdCreatedFromSystem.BKDATA.value
+                if allocate_data_id and use_v4
+                else DataIdCreatedFromSystem.BKGSE.value
             )
-            if (
-                settings.metadata.enable_v2_vm_data_link and etl_config in ENABLE_V4_DATALINK_ETL_CONFIGS
-            ) or enabled_custom_event_v4:
+
+        if allocate_data_id:
+            if created_from == DataIdCreatedFromSystem.BKDATA.value:
                 logger.info(f"apply for data id from bkdata,type_label->{type_label},etl_config->{etl_config}")
                 is_base = False
 
@@ -636,7 +641,6 @@ class DataSource(models.Model):
                     event_type=event_type,
                     prefer_kafka_cluster_name=mq_cluster.cluster_name,
                 )
-                created_from = DataIdCreatedFromSystem.BKDATA.value
             else:
                 bk_data_id = cls.apply_for_data_id_from_gse(bk_tenant_id, operator)
 
@@ -999,7 +1003,7 @@ class DataSource(models.Model):
         result = api.gse.add_route(
             bk_tenant_id=self.bk_tenant_id or DEFAULT_TENANT_ID,
             metadata={"channel_id": self.bk_data_id, "plat_name": config.DEFAULT_GSE_API_PLAT_NAME},
-            operation={"operator_name": settings.blueking.common_username},
+            operation={"operator_name": single_tenant_backend_username(settings.blueking.common_username)},
             route=[self.gse_route_config],
         )
         return result.get("channel_id", -1) == self.bk_data_id
@@ -1013,7 +1017,7 @@ class DataSource(models.Model):
             result = api.gse.query_route(
                 bk_tenant_id=self.bk_tenant_id,
                 condition={"plat_name": config.DEFAULT_GSE_API_PLAT_NAME, "channel_id": self.bk_data_id},
-                operation={"operator_name": DEFAULT_USERNAME},
+                operation={"operator_name": single_tenant_backend_username(DEFAULT_USERNAME)},
             )
             return True
         except BkApiError as e:
@@ -1024,7 +1028,7 @@ class DataSource(models.Model):
         params = {
             "bk_tenant_id": self.bk_tenant_id,
             "metadata": {"channel_id": self.bk_data_id, "plat_name": config.DEFAULT_GSE_API_PLAT_NAME},
-            "operation": {"operator_name": DEFAULT_USERNAME},
+            "operation": {"operator_name": single_tenant_backend_username(DEFAULT_USERNAME)},
             "route": [self.gse_route_config],
         }
         result = api.gse.add_route(**params)
@@ -1037,7 +1041,7 @@ class DataSource(models.Model):
 
         params = {
             "condition": {"plat_name": config.DEFAULT_GSE_API_PLAT_NAME, "channel_id": self.bk_data_id},
-            "operation": {"operator_name": settings.blueking.common_username},
+            "operation": {"operator_name": single_tenant_backend_username(settings.blueking.common_username)},
         }
         try:
             result = api.gse.query_route(bk_tenant_id=self.bk_tenant_id or DEFAULT_TENANT_ID, **params)

@@ -10,13 +10,22 @@ specific language governing permissions and limitations under the License.
 
 import abc
 import json
+from decimal import Decimal
 
+import ijson
 from django.conf import settings
 from rest_framework import serializers
 
+from api.bkdata import result_table
 from bkmonitor.utils.cache import CacheType
 from bkmonitor.utils.request import get_request
-from bkmonitor.utils.user import get_admin_username
+from bkmonitor.utils.user import (
+    get_admin_username,
+    get_local_username,
+    get_request_username,
+    make_userinfo,
+    single_tenant_backend_username,
+)
 from constants.dataflow import AutoOffsetResets
 from core.drf_resource import APIResource
 from core.errors.common import UserInfoMissing
@@ -81,7 +90,11 @@ class ListResultTableResource(BkDataAPIGWResource):
 
     action = "/v3/meta/result_tables/"
     method = "GET"
-    backend_cache_type = CacheType.METADATA
+
+    @property
+    def backend_cache_type(self):
+        # v4 在租户、namespace、页维度共享缓存，切换时不读取旧的业务缓存。
+        return None if settings.ENABLE_BKBASE_RESULT_TABLE_V4 else CacheType.METADATA
 
     class RequestSerializer(serializers.Serializer):
         related = serializers.ListField(required=False, default=["fields", "storages"], label="查询条件")
@@ -91,6 +104,19 @@ class ListResultTableResource(BkDataAPIGWResource):
         storages = serializers.ListField(required=False)
 
     def perform_request(self, params):
+        if settings.ENABLE_BKBASE_RESULT_TABLE_V4:
+            self._set_tenant_id(params)
+            biz_ids = params.get("bk_biz_id")
+            if isinstance(biz_ids, int):
+                biz_ids = [biz_ids]
+            return [
+                table
+                for page in iter_result_table_pages(
+                    self._get_tenant_id(), biz_ids, params.get("storages"), min(params["page_size"], 500)
+                )
+                for table in page
+            ]
+
         # 分页拉取，当前接口为返回 total_count 因此同步翻页拉取
         result_table_list = []
         page = 1
@@ -122,14 +148,8 @@ class ListResultTableResource(BkDataAPIGWResource):
         return result_table_list
 
 
-class BulkListResultTableResource(BkDataAPIGWResource):
-    """
-    按照业务ID批量拉取计算平台结果表元信息
-    """
-
-    action = "/v3/meta/result_tables/"
-    method = "GET"
-    backend_cache_type = CacheType.METADATA
+class BulkListResultTableResource(ListResultTableResource):
+    """按照业务ID批量拉取计算平台结果表元信息"""
 
     class RequestSerializer(serializers.Serializer):
         related = serializers.ListField(required=False, default=["fields", "storages"], label="查询条件")
@@ -137,37 +157,6 @@ class BulkListResultTableResource(BkDataAPIGWResource):
         generate_type = serializers.CharField(required=False, default="user")
         page_size = serializers.IntegerField(required=False, default=5000, max_value=5000)
         storages = serializers.ListField(required=False)
-
-    def perform_request(self, params):
-        # 分页拉取，当前接口为返回 total_count 因此同步翻页拉取
-        result_table_list = []
-        page = 1
-        while True:
-            params.update(
-                {
-                    "page": page,
-                }
-            )
-            data = super().perform_request(params)
-            data_length = len(data)
-
-            # 过滤存储类型
-            if params.get("storages"):
-                expect_storages = set(params["storages"])
-                tables = []
-                for table in data:
-                    storages = {key for key, info in table["storages"].items() if info["active"]}
-                    if not expect_storages & storages:
-                        continue
-                    tables.append(table)
-            else:
-                tables = data
-
-            result_table_list += tables
-            if data_length < params["page_size"]:
-                break
-            page += 1
-        return result_table_list
 
 
 class GetResultTableResource(BkDataAPIGWResource):
@@ -182,8 +171,27 @@ class GetResultTableResource(BkDataAPIGWResource):
         result_table_id = serializers.CharField(required=True, label="结果表名称")
         related = serializers.ListField(required=False, default=["fields", "storages"], label="查询条件")
 
-    def get_request_url(self, validated_request_data):
-        return super().get_request_url(validated_request_data).format(**validated_request_data)
+    def perform_request(self, params):
+        if not settings.ENABLE_BKBASE_RESULT_TABLE_V4:
+            return super().perform_request(params)
+
+        tenant = self._get_tenant_id()
+        rt_id = params["result_table_id"]
+        bkbase_tenant = tenant if settings.ENABLE_MULTI_TENANT_MODE else "default"
+        resource = _ResultTableDetail().request(
+            bk_tenant_id=tenant,
+            tenant=bkbase_tenant,
+            result_table_id=rt_id,
+        )
+        # BKBase 按 tenant 消歧时可能回退到其他租户的全局唯一同名表。
+        if not resource or resource["metadata"]["tenant"] != bkbase_tenant:
+            return {}
+        table = result_table.table_info(resource, rt_id)
+        if "fields" not in params["related"]:
+            table.pop("fields")
+        if "storages" in params["related"]:
+            table["storages"] = result_table.detail_storages(resource)
+        return table
 
 
 class GetDataLinkMetadataResource(BkDataAPIGWResource):
@@ -221,22 +229,35 @@ class QueryDataResource(UseSaaSAuthInfoMixin, BkDataQueryAPIGWResource):
         _user_request = serializers.BooleanField(required=False, label="是否指定使用 user 鉴权请求接口", default=False)
 
     def full_request_data(self, validated_request_data):
+        user_request = validated_request_data.get("_user_request", False)
+        use_token = not user_request and bool(settings.BKDATA_DATA_TOKEN)
+        configured = not settings.ENABLE_MULTI_TENANT_MODE and (settings.BK_ADMIN_USERNAME or "").strip()
+        # Token 请求沿用原网关身份，不依赖虚拟管理员查询。
+        if use_token and configured and not getattr(self, "bk_username", None):
+            self.bk_username = get_request_username() or get_local_username() or settings.COMMON_USERNAME
         validated_request_data = super().full_request_data(validated_request_data)
-        if validated_request_data.get("_user_request", False):
-            validated_request_data["bkdata_authentication_method"] = "user"
-            self.bk_username = settings.COMMON_USERNAME
+        if use_token:
+            validated_request_data["bkdata_authentication_method"] = "token"
+            validated_request_data["bkdata_data_token"] = settings.BKDATA_DATA_TOKEN
+            return validated_request_data
+
+        validated_request_data["bkdata_authentication_method"] = "user"
+        if settings.ENABLE_MULTI_TENANT_MODE:
+            # 网关头与 BKData 用户鉴权共用同一身份。调用方传空用户名时再按租户补齐。
+            if not validated_request_data.get("bk_username"):
+                validated_request_data.update(make_userinfo(bk_tenant_id=self._get_tenant_id()))
+            self.bk_username = validated_request_data["bk_username"]
+        else:
+            self.bk_username = single_tenant_backend_username(settings.COMMON_USERNAME)
+            if configured:
+                validated_request_data["bk_username"] = self.bk_username
+        if user_request:
             validated_request_data.pop("_user_request", None)
         else:
-            if settings.BKDATA_DATA_TOKEN:
-                validated_request_data["bkdata_authentication_method"] = "token"
-                validated_request_data["bkdata_data_token"] = settings.BKDATA_DATA_TOKEN
-            else:
-                validated_request_data["bkdata_authentication_method"] = "user"
-                self.bk_username = settings.COMMON_USERNAME
-                try:
-                    validated_request_data["_origin_user"] = get_request().user.username
-                except Exception:
-                    pass
+            try:
+                validated_request_data["_origin_user"] = get_request().user.username
+            except Exception:
+                pass
         return validated_request_data
 
 
@@ -245,6 +266,7 @@ class QueryProfileDataResource(QueryDataResource):
     Profile专用查询入口，可以独立切换查询地址
     """
 
+    action = "/v3/queryengine/profiling/query_sync/"
     base_url = settings.BKDATA_PROFILE_QUERY_API_BASE_URL or QueryDataResource.base_url
 
 
@@ -271,7 +293,7 @@ class DataAccessAPIResource(BkDataAPIGWResource, metaclass=abc.ABCMeta):
             if not self.bk_username:
                 raise UserInfoMissing
         else:
-            self.bk_username = settings.BK_DATA_PROJECT_MAINTAINER
+            self.bk_username = single_tenant_backend_username(settings.BK_DATA_PROJECT_MAINTAINER)
         validated_request_data["bk_username"] = self.bk_username
         return validated_request_data
 
@@ -1198,6 +1220,23 @@ class ApplyDataLink(DataAccessAPIResource):
         config = serializers.ListField(default=list, label="资源描述")
 
 
+class GetNamespace(DataAccessAPIResource):
+    """查询 BKBase 项目所属业务。"""
+
+    use_tenant_admin = True
+    method = "GET"
+
+    @property
+    def action(self):
+        if settings.ENABLE_MULTI_TENANT_MODE:
+            return "/v4/tenants/{bk_tenant_id}/namespaces/{name}"
+        return "/v4/tenants/default/namespaces/{name}"
+
+    class RequestSerializer(serializers.Serializer):
+        bk_tenant_id = serializers.CharField(label="租户ID")
+        name = serializers.CharField(label="项目名称")
+
+
 class GetDataLink(DataAccessAPIResource):
     """获取数据链路"""
 
@@ -1239,6 +1278,102 @@ class ListDataLink(UseSaaSAuthInfoMixin, DataAccessAPIResource):
         kind = serializers.CharField(required=True, label="资源类型")
 
 
+class _ResultTableDetail(UseSaaSAuthInfoMixin, DataAccessAPIResource):
+    action = "/system/v4/result_tables/{result_table_id}/"
+    method = "GET"
+    use_tenant_admin = True
+
+    class RequestSerializer(CommonRequestSerializer):
+        result_table_id = serializers.CharField()
+        tenant = serializers.CharField()
+
+
+class _ResultTableNamespaces(UseSaaSAuthInfoMixin, DataAccessAPIResource):
+    action = "/system/v4/tenants/{tenant}/namespaces/"
+    method = "GET"
+    use_tenant_admin = True
+    backend_cache_type = CacheType.METADATA
+
+    class RequestSerializer(CommonRequestSerializer):
+        tenant = serializers.CharField()
+
+
+class _ResultTablePage(ListDataLink):
+    backend_cache_type = CacheType.METADATA
+
+    class RequestSerializer(ListDataLink.RequestSerializer):
+        page = serializers.IntegerField(min_value=1)
+        page_size = serializers.IntegerField(min_value=1)
+        storages = serializers.CharField()
+
+
+def list_bkbase_namespaces(bk_tenant_id: str) -> list[dict]:
+    """以后台身份查询租户下的 BKBase V4 项目。"""
+    tenant = bk_tenant_id if settings.ENABLE_MULTI_TENANT_MODE else "default"
+    return _ResultTableNamespaces().request(bk_tenant_id=bk_tenant_id, tenant=tenant)
+
+
+def iter_result_table_pages(bk_tenant_id, biz_ids, storages, page_size=500):
+    """每个 namespace 独立翻页，按原始页长度结束，避免提前截断或全量驻留。"""
+    namespaces = list_bkbase_namespaces(bk_tenant_id)
+    businesses = {int(biz_id) for biz_id in biz_ids} if biz_ids is not None else None
+    expected = set(storages or [])
+    if "databus_tspider" in expected:
+        expected.remove("databus_tspider")
+        expected.add("tspider")
+    for ns in namespaces:
+        page = 1
+        while True:
+            # storages 仅补充指定类型的 Binding，获取全部支持类型以保留多存储选项。
+            resources = _ResultTablePage().request(
+                bk_tenant_id=bk_tenant_id,
+                namespace=ns["metadata"]["name"],
+                kind="resulttables",
+                page=page,
+                page_size=page_size,
+                storages=",".join(result_table.BINDING_TYPES.values()),
+            )
+            tables = []
+            for resource in resources:
+                if businesses is not None and resource["spec"]["bizId"] not in businesses:
+                    continue
+                labels = resource["metadata"]["labels"]
+                if labels.get("processing_type") == "queryset":
+                    continue
+                bindings = resource.get("storages") or {}
+                if expected and expected.isdisjoint(bindings):
+                    continue
+                table = result_table.table_info(resource)
+                table["storages"] = {kind: {"active": True} for kind in bindings}
+                tables.append(table)
+            if tables:
+                yield tables
+            if len(resources) < page_size:
+                break
+            page += 1
+
+
+class ListDatabusForRefresh(ListDataLink):
+    """同步仅使用 transform.kind；流式丢弃清洗规则和 TransferAdaptor 内嵌的表结构。"""
+
+    @staticmethod
+    def stream_json_decoder(stream):
+        def refresh_fields():
+            # BKBase 标准响应位于 data，兼容 APIResource 直接返回数组的情况。
+            transform_items = ("data.item.spec.transforms.item", "item.spec.transforms.item")
+            nested_fields = tuple(prefix + "." for prefix in transform_items)
+            kind_fields = {prefix + ".kind" for prefix in transform_items}
+            for prefix, event, value in ijson.parse(stream):
+                if prefix.startswith(nested_fields) and prefix not in kind_fields:
+                    continue
+                if event == "map_key" and prefix in transform_items and value != "kind":
+                    continue
+                yield prefix, event, float(value) if isinstance(value, Decimal) else value
+
+        (payload,) = ijson.items(refresh_fields(), "")
+        return payload
+
+
 class DeleteDataLink(DataAccessAPIResource):
     """删除数据链路"""
 
@@ -1255,34 +1390,6 @@ class DeleteDataLink(DataAccessAPIResource):
         kind = serializers.CharField(label="资源类型")
         namespace = serializers.CharField(label="命名空间")
         name = serializers.CharField(label="资源名称")
-
-
-class ApplyRecordRuleFlow(ApplyDataLink):
-    """通过预计算专用网关创建或更新 Flow"""
-
-    use_tenant_admin = False
-
-    @property
-    def base_url(self):
-        return settings.BKDATA_RECORD_RULE_API_BASE_URL or BkDataAPIGWResource.base_url
-
-
-class GetRecordRuleFlow(GetDataLink):
-    """通过预计算专用网关查询 Flow"""
-
-    use_tenant_admin = False
-
-    @property
-    def base_url(self):
-        return settings.BKDATA_RECORD_RULE_API_BASE_URL or BkDataAPIGWResource.base_url
-
-
-class DeleteRecordRuleFlow(DeleteDataLink):
-    """通过预计算专用网关删除 Flow"""
-
-    @property
-    def base_url(self):
-        return settings.BKDATA_RECORD_RULE_API_BASE_URL or BkDataAPIGWResource.base_url
 
 
 class NotifyLogDataIdChanged(DataAccessAPIResource):
@@ -1486,8 +1593,8 @@ class GetStorageMetricsDataCount(DataAccessAPIResource):
 
     def full_request_data(self, validated_request_data):
         validated_request_data = super().full_request_data(validated_request_data)
-        validated_request_data["bk_username"] = settings.COMMON_USERNAME
-        self.bk_username = settings.COMMON_USERNAME
+        self.bk_username = single_tenant_backend_username(settings.COMMON_USERNAME)
+        validated_request_data["bk_username"] = self.bk_username
         return validated_request_data
 
 
@@ -1504,8 +1611,8 @@ class GetDataBusSamplingData(DataAccessAPIResource):
 
     def full_request_data(self, validated_request_data):
         validated_request_data = super().full_request_data(validated_request_data)
-        validated_request_data["bk_username"] = settings.COMMON_USERNAME
-        self.bk_username = settings.COMMON_USERNAME
+        self.bk_username = single_tenant_backend_username(settings.COMMON_USERNAME)
+        validated_request_data["bk_username"] = self.bk_username
         return validated_request_data
 
 
@@ -1523,8 +1630,8 @@ class GetRawDataStoragesInfo(DataAccessAPIResource):
 
     def full_request_data(self, validated_request_data):
         validated_request_data = super().full_request_data(validated_request_data)
-        validated_request_data["bk_username"] = settings.COMMON_USERNAME
-        self.bk_username = settings.COMMON_USERNAME
+        self.bk_username = single_tenant_backend_username(settings.COMMON_USERNAME)
+        validated_request_data["bk_username"] = self.bk_username
         return validated_request_data
 
 

@@ -12,6 +12,7 @@ from rest_framework import serializers
 from django.utils.translation import gettext as _
 
 from apm.constants import (
+    ACTIVE_PROFILING_PLANNED_SCHEDULE_TYPES,
     ACTIVE_PROFILING_QUERY_SOURCES,
     ACTIVE_PROFILING_STATUSES,
     ACTIVE_PROFILING_TOPK_FIELDS,
@@ -134,13 +135,17 @@ class ActiveProfilingExecutionKeySerializer(serializers.Serializer):
 class ActiveProfilingExecutionDetailRequestSerializer(
     ActiveProfilingExecutionKeySerializer, ActiveProfilingQuerySourceSerializer
 ):
-    pass
+    # 计划 ID 与立即执行的执行行 id 来自不同的表，数值可能相同；传入执行方式时 MySQL 与 Event 回查都按它精确定位
+    schedule_type = serializers.ChoiceField(
+        label="执行方式", choices=("immediate", *ACTIVE_PROFILING_PLANNED_SCHEDULE_TYPES), required=False
+    )
 
 
 class ActiveProfilingExecutionCancelRequestSerializer(ActiveProfilingExecutionKeySerializer):
     class HostSerializer(serializers.Serializer):
         bk_host_id = serializers.IntegerField(label="主机 ID")
-        ip = serializers.CharField(label="主机 IP")
+        # 取消按主机 ID 下发，IP 只用于报错文案；执行时 CMDB 取不到 IP 的主机，执行记录里 IP 为空
+        ip = serializers.CharField(label="主机 IP", allow_blank=True, default="")
 
     hosts = serializers.ListField(label="待取消主机", child=HostSerializer(), allow_empty=False)
 
@@ -168,6 +173,13 @@ class ActiveProfilingTaskSubmitRequestSerializer(serializers.Serializer):
     schedule = serializers.DictField(label="调度配置")
     collector_config = serializers.DictField(label="采集参数")
     resource_guard_config = serializers.DictField(label="资源保护参数")
+    # 从计划点立即执行时传该计划 ID，按计划筛选执行时一并命中
+    source_task_id = serializers.IntegerField(label="触发计划 ID", min_value=1, required=False)
+
+    def validate(self, attrs):
+        if "source_task_id" in attrs and attrs["schedule"].get("type") != "immediate":
+            raise serializers.ValidationError("source_task_id 只能随立即执行提交")
+        return attrs
 
 
 class ActiveProfilingTaskEditRequestSerializer(ActiveProfilingTaskSubmitRequestSerializer):

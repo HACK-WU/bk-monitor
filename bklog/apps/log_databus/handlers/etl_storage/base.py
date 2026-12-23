@@ -33,22 +33,24 @@ from apps.exceptions import ApiResultError, ValidationError
 from apps.feature_toggle.handlers.toggle import FeatureToggleObject
 from apps.log_databus.constants import (
     BKDATA_ES_TYPE_MAP,
+    DEFAULT_ES_INDEX_IGNORE_ABOVE,
     DORIS_CLUSTER_TYPE,
     FIELD_TEMPLATE,
+    MIN_FLATTENED_SUPPORT_VERSION,
+    MIN_INDEX_IGNORE_ABOVE_SUPPORT_VERSION,
     PARSE_FAILURE_FIELD,
+    STORAGE_CLUSTER_TYPE,
     V4_RESERVED_FIELD_NAMES,
     EtlConfig,
     MetadataTypeEnum,
-    MIN_FLATTENED_SUPPORT_VERSION,
-    STORAGE_CLUSTER_TYPE,
 )
 from apps.log_databus.exceptions import (
+    ClusteringSourceTimeMismatch,
     EtlParseTimeFieldException,
     HotColdCheckException,
 )
 from apps.log_databus.handlers.collector_scenario import CollectorScenario
-from apps.log_databus.handlers.collector_scenario.utils import build_es_option_type
-from apps.log_databus.models import CollectorConfig, CollectorPlugin
+from apps.log_databus.models import CollectorConfig, CollectorPlugin, CollectorStartRecovery
 from apps.log_databus.utils.es_config import get_es_config, is_version_less_than
 from apps.log_databus.utils.storage_config import build_storage_retention_config, get_storage_retention
 from apps.log_search.constants import (
@@ -69,6 +71,8 @@ class EtlStorage:
     """
     清洗入库
     """
+
+    ETL_REVISION_OPTION = "bklog_etl_revision"
 
     # 子类需重载
     etl_config = None
@@ -93,6 +97,19 @@ class EtlStorage:
             return etl_storage()
         except ImportError as error:
             raise NotImplementedError(f"{etl_config} not implement, error: {error}")
+
+    @classmethod
+    def read_bound_result_table(cls, instance):
+        """只从原表读取自定义上报配置。读取失败不能退回建表或套用缓存。"""
+        table = TransferApi.get_result_table_uncached({"table_id": instance.table_id}) or {}
+        if (
+            table.get("table_id") != instance.table_id
+            or table.get("bk_data_id") is None
+            or str(table["bk_data_id"]) != str(instance.bk_data_id)
+            or not isinstance(table.get("option"), dict)
+        ):
+            raise ValidationError(_("无法确认已有结果表的归属或清洗配置，请刷新后重试"))
+        return table
 
     @classmethod
     def get_etl_config(cls, result_table_config, default="bk_log_text"):
@@ -1220,6 +1237,147 @@ class EtlStorage:
             field_list.append(nano_time_field)
         return {"fields": field_list, "time_field": time_field}
 
+    def _build_save_config(
+        self, fields, etl_params, builtin, es_version, enable_v4, storage_cluster_type, table, source=None
+    ):
+        # 聚类重存复用已生效的字段映射。普通保存按表单选择重新生成取值规则。
+        inherit = (
+            source is not None
+            and enable_v4
+            and storage_cluster_type == STORAGE_CLUSTER_TYPE
+            and table.get("field_list")
+            and self.get_etl_config(table, default=EtlConfig.BK_LOG_TEXT) == self.etl_config
+        )
+        source_keys = {}
+        if inherit:
+            source_keys = {f["field_name"]: f.get("alias_name") or f["field_name"] for f in table["field_list"]}
+            for field in [*builtin["fields"], builtin["time_field"]]:
+                if field["field_name"] in source_keys:
+                    field["alias_name"] = source_keys[field["field_name"]]
+        if source is not None:
+            keys = source["result_table"]["option"].get("es_unique_field_list")
+            if "es_storage_config" in source:
+                keys = source["es_storage_config"]["unique_field_list"]
+            if keys is not None:
+                builtin["option"]["es_unique_field_list"] = keys
+        generated = self.get_result_table_config(
+            fields,
+            etl_params,
+            builtin,
+            es_version=es_version,
+            enable_v4=enable_v4,
+            storage_cluster_type=storage_cluster_type,
+        )
+        self.add_metadata_path_configs(etl_params.get("path_regexp", ""), generated)
+        if source is not None:
+            original = source["result_table"]
+            if (generated["option"].get("separator_configs") or []) != (
+                original["option"].get("separator_configs") or []
+            ):
+                raise ValidationError(_("清洗路径提取配置已变化"))
+            self._validate_clustering_source_time(original, generated)
+            # Transfer 首次切换时还没有 V4 ES Binding，沿用正常保存生成的存储配置。
+            if "es_storage_config" in source:
+                generated["option"]["log_v4_data_link"]["es_storage_config"] = source["es_storage_config"]
+
+        if not inherit or not generated["option"].get("log_v4_data_link"):
+            return generated
+        option = generated["option"]["log_v4_data_link"]
+        if self.etl_config in (EtlConfig.BK_LOG_JSON, EtlConfig.BK_LOG_REGEXP, EtlConfig.BK_LOG_DELIMITER):
+            source_key = table["option"].get("separator_node_source", "data")
+            if not isinstance(source_key, str) or not source_key:
+                raise ValidationError("Active separator_node_source must be a non-empty string")
+            parser_inputs = [
+                rule["operator"]
+                for rule in option["clean_rules"]
+                if rule["input_id"] == "iter_item"
+                and rule["output_id"] == "iter_string"
+                and rule["operator"]["type"] == "get"
+            ]
+            if len(parser_inputs) != 1:
+                raise ValidationError("Clean parser input could not be uniquely identified")
+            generated["option"]["separator_node_source"] = source_key
+            parser_inputs[0]["key_index"] = [{"type": "key", "value": source_key}]
+
+        if source_keys.get("log", "data") != "data":
+            for field in generated["field_list"]:
+                if field["field_name"] == "log":
+                    field["alias_name"] = source_keys["log"]
+            for rule in option["clean_rules"]:
+                if (
+                    rule.get("input_id") == "iter_item"
+                    and rule.get("output_id") == "log"
+                    and rule["operator"]["type"] == "assign"
+                ):
+                    rule["operator"]["key_index"] = source_keys["log"]
+        return generated
+
+    def _validate_clustering_source_time(self, original, generated):
+        previous = self._time_extraction(original["field_list"])
+        current = self._time_extraction(generated["field_list"])
+        old_time = next((field for field in original["field_list"] if field["field_name"] == "time"), None)
+        if (
+            old_time
+            and (
+                "time" in previous
+                or old_time.get("alias_name")
+                or old_time.get("default_value")
+                or old_time.get("is_disabled")
+            )
+            and not any(field["field_name"] == "time" for field in generated["field_list"])
+        ):
+            primary_time = next(
+                (field for field in original["field_list"] if field["field_name"] == "dtEventTimeStamp"), {}
+            )
+            legacy_option = old_time.get("option") or {}
+            primary_option = primary_time.get("option") or {}
+            # 旧表可能显式登记 time，V4 则用与 dtEventTimeStamp 同源的 Clean 规则产出。
+            time_rules = [
+                (
+                    rule["input_id"],
+                    {k: v for k, v in rule["operator"].items() if k not in {"alias", "desc", "output_type"}},
+                )
+                for rule in generated["option"].get("log_v4_data_link", {}).get("clean_rules", [])
+                if rule["output_id"] in {"time", "dtEventTimeStamp"}
+            ]
+            if (
+                not previous.get("time")
+                or previous["time"] != previous.get("dtEventTimeStamp")
+                or (old_time.get("alias_name") or "time") != (primary_time.get("alias_name") or "dtEventTimeStamp")
+                or any(
+                    legacy_option.get(key) != primary_option.get(key) for key in ("field_index", "es_type", "es_format")
+                )
+                or (old_time.get("default_value") or "") != (primary_time.get("default_value") or "")
+                or old_time.get("is_disabled")
+                or len(time_rules) != 2
+                or time_rules[0] != time_rules[1]
+            ):
+                raise ClusteringSourceTimeMismatch(_("清洗字段 time 的取值或时间配置已变化"))
+            previous.pop("time")
+        if previous != current:
+            raise ClusteringSourceTimeMismatch(_("清洗字段取值或时间配置已变化"))
+
+    @staticmethod
+    def _time_extraction(fields):
+        keys = ("real_path", "time_zone", "time_format", "time_layout", "timestamp_unit", "default_function")
+        result = {}
+        for field in fields:
+            option = dict(field.get("option") or {})
+            # metadata 比较 Consul 方向字段，此处比较 RT 方向的输出名。
+            if (
+                field["field_name"] in {"dtEventTimeStamp", "time"}
+                and not option.get("real_path")
+                and not option.get("default_function")
+                and option.get("es_type") == "date"
+                and option.get("time_format") == "yyyy-MM-dd HH:mm:ss"
+                and option.get("time_zone") == 0
+                and option.get("timestamp_unit") is None
+            ):
+                option["timestamp_unit"] = "s"
+            if any(option.get(key) is not None for key in keys):
+                result[field["field_name"]] = tuple(option.get(key) for key in keys)
+        return result
+
     def update_or_create_result_table(
         self,
         instance: CollectorConfig | CollectorPlugin,
@@ -1239,6 +1397,13 @@ class EtlStorage:
         total_shards_per_node: int = None,
         labels: dict = None,
         storage_cluster_type=STORAGE_CLUSTER_TYPE,
+        resave_v4_source=None,
+        *,
+        sync_result_table=False,
+        etl_revision=None,
+        approved_ticket_sn=None,
+        before_write=None,
+        current_table=None,
     ):
         """
         创建或更新结果表
@@ -1325,12 +1490,24 @@ class EtlStorage:
             "label": instance.category_id,
             "option": {},
             "field_list": [],
-            "warm_phase_days": 0,
-            "warm_phase_settings": {},
         }
         if labels is not None:
             params["labels"] = labels
-        index_settings = index_settings or {}
+        index_settings = copy.deepcopy(index_settings or {})
+        if (
+            storage_cluster_type == STORAGE_CLUSTER_TYPE
+            and es_version.split(".", 1)[0] in {"8", "9"}
+            and "codec" not in index_settings
+            and "codec" not in index_settings.get("index", {})
+        ):
+            index_settings.setdefault("index.codec", "best_compression")
+        # ES 8.16+ 支持索引级 index.mapping.ignore_above，避免超长 keyword/flattened 在 DocumentParser 阶段整条拒写丢数。
+        if (
+            storage_cluster_type == STORAGE_CLUSTER_TYPE
+            and not is_version_less_than(es_version, MIN_INDEX_IGNORE_ABOVE_SUPPORT_VERSION)
+            and not self._has_index_mapping_ignore_above(index_settings)
+        ):
+            index_settings.setdefault("index.mapping.ignore_above", DEFAULT_ES_INDEX_IGNORE_ABOVE)
         if total_shards_per_node is not None and total_shards_per_node > 0:
             index_settings.update({"index.routing.allocation.total_shards_per_node": total_shards_per_node})
         params["default_storage_config"]["index_settings"].update(index_settings)
@@ -1338,14 +1515,54 @@ class EtlStorage:
         # 增加冷热集群配置参数
         params = self._deal_hot_warm_config(allocation_min_days, hot_warm_config, params)
 
-        # 获取结果表是否已经创建，如果创建则选择更新
-        table_id = ""
-        current_result_table_config = {}
-        try:
-            current_result_table_config = TransferApi.get_result_table({"table_id": params["table_id"]})
-            table_id = current_result_table_config.get("table_id")
-        except ApiResultError:
-            pass
+        previous_revision = None
+        # 聚类重存使用本次回读的字段与清洗配置，metadata 持锁校验同一版本。
+        if resave_v4_source is not None:
+            current_result_table_config = resave_v4_source["result_table"]
+            table_id = current_result_table_config["table_id"]
+            if not table_id or table_id != instance.table_id or table_id != params["table_id"]:
+                raise ValidationError(_("原结果表不存在或已变更"))
+        elif before_write and instance.table_id:
+            # 已有关联的自定义上报只能修改原表。读失败时不能退回建表，也不能用缓存推断写前版本。
+            table_id = params["table_id"] = instance.table_id
+            current_result_table_config = current_table or self.read_bound_result_table(instance)
+            previous_revision = current_result_table_config["option"].get(self.ETL_REVISION_OPTION)
+        else:
+            table_id = ""
+            current_result_table_config = {}
+            # 首次建表可能已在远端成功、本地回滚。重试必须读取本次生效的表，不能用旧缓存。
+            initial_write = bool(etl_revision) and not instance.table_id
+            read_table = TransferApi.get_result_table_uncached if initial_write else TransferApi.get_result_table
+            try:
+                current_result_table_config = read_table({"table_id": params["table_id"]})
+                table_id = current_result_table_config.get("table_id")
+            except ApiResultError:
+                pass
+            if initial_write and current_result_table_config:
+                options = current_result_table_config.get("option")
+                if (
+                    table_id != params["table_id"].lower()
+                    or current_result_table_config.get("bk_data_id") is None
+                    or str(current_result_table_config["bk_data_id"]) != str(instance.bk_data_id)
+                    or not isinstance(options, dict)
+                    or current_result_table_config.get("is_enable") is None
+                ):
+                    raise ValidationError(_("无法确认已有结果表的归属或清洗配置，请刷新后重试"))
+                previous_revision = options.get(self.ETL_REVISION_OPTION)
+                if not current_result_table_config["is_enable"]:
+                    # 只允许复用本采集项因工单替换而补停的同一版本，和新规则一起同步启用。
+                    stopped = CollectorStartRecovery.unbound_tables(instance, table_id)
+                    if (
+                        not approved_ticket_sn
+                        or approved_ticket_sn != instance.itsm_ticket_sn
+                        or not previous_revision
+                        or not stopped.filter(payload__etl_revision=previous_revision).exists()
+                    ):
+                        raise ValidationError(_("已有结果表已停用，请核对采集项状态"))
+                    params["is_enable"] = True
+                # 本地 V4 开关随事务回滚时，按远端版本重新生成本次请求的清洗规则。
+                if options.get("enable_log_v4_data_link", bool(options.get("log_v4_data_link"))):
+                    instance.enable_v4 = True
 
         if not table_id and (
             storage_cluster_type == DORIS_CLUSTER_TYPE
@@ -1353,7 +1570,9 @@ class EtlStorage:
         ):
             if hasattr(instance, "enable_v4"):
                 instance.enable_v4 = True
-                instance.save()
+                # 带版本的首次建表由 TransferEtlHandler 统一保存，避免提前提交 V4 和分片配置。
+                if not etl_revision:
+                    instance.save()
 
         # 获取清洗配置
         collector_scenario = CollectorScenario.get_instance(collector_scenario_id=instance.collector_scenario_id)
@@ -1366,29 +1585,30 @@ class EtlStorage:
         )
         enable_v4 = getattr(instance, "enable_v4", False)
 
+        if resave_v4_source is not None:
+            enable_v4 = True
+
         if not enable_v4:
             # 如果将 doris 作为存储集群, 则强制开启 v4 清洗
             if storage_cluster_type == DORIS_CLUSTER_TYPE:
                 enable_v4 = True
 
         etl_params["bk_biz_id"] = instance.get_bk_biz_id()
-        result_table_config = self.get_result_table_config(
+        result_table_config = self._build_save_config(
             fields,
             etl_params,
             built_in_config,
-            es_version=es_version,
-            enable_v4=enable_v4,
-            storage_cluster_type=storage_cluster_type,
+            es_version,
+            enable_v4,
+            storage_cluster_type,
+            current_result_table_config,
+            resave_v4_source,
         )
         is_nanos = False
         for rt_field in result_table_config["field_list"]:
             if rt_field["field_name"] == "dtEventTimeStampNanos":
                 is_nanos = True
                 break
-
-        # 添加元数据路径配置到结果表配置中
-        etl_path_regexp = etl_params.get("path_regexp", "")
-        self.add_metadata_path_configs(etl_path_regexp, result_table_config)
 
         params.update(result_table_config)
 
@@ -1452,6 +1672,18 @@ class EtlStorage:
         if "time_option" in params and "es_doc_values" in params["time_option"]:
             del params["time_option"]["es_doc_values"]
 
+        # 版本与结果表一起提交，区分同一集群上先后成功的两次写入。
+        if etl_revision:
+            params["option"][self.ETL_REVISION_OPTION] = etl_revision
+
+        # 创建与修改都可能在响应超时后才提交。建表时 metadata 会将完整表名转为小写。
+        if before_write:
+            before_write(
+                table_id or params["table_id"].lower(),
+                is_nanos,
+                {"creating": not table_id, "previous_revision": previous_revision},
+            )
+
         # 兼容插件与采集项
         if not table_id:
             # 创建结果表
@@ -1460,17 +1692,36 @@ class EtlStorage:
         else:
             # 更新结果表
             params["table_id"] = table_id
-            from apps.log_databus.tasks.collector import modify_result_table
+            from apps.log_databus.tasks.collector import modify_result_table, modify_result_table_sync
 
-            modify_result_table.delay(params)
+            if resave_v4_source is None:
+                # 首次本地关联时远端可能已建表。带版本的恢复任务只对应已同步提交的结果表。
+                if sync_result_table or etl_revision:
+                    modify_result_table_sync(params)
+                else:
+                    modify_result_table.delay(params)
+            else:
+                params["clustering_source"] = {
+                    "data_id": instance.bk_data_id,
+                    "revision": resave_v4_source["source_revision"],
+                }
+                modify_result_table_sync(params)
+
+        # 带版本的提交由 TransferEtlHandler 在可对账的范围内落库，包括首次保存 table_id。
+        changed_fields = []
+        if resave_v4_source is not None and not instance.enable_v4:
+            instance.enable_v4 = True
+            changed_fields.append("enable_v4")
+        if hasattr(instance, "is_nanos") and instance.is_nanos != is_nanos:
+            instance.is_nanos = is_nanos
+            changed_fields.append("is_nanos")
 
         if not instance.table_id:
             instance.table_id = table_id
-            instance.save()
-
-        if hasattr(instance, "is_nanos") and instance.is_nanos != is_nanos:
-            instance.is_nanos = is_nanos
-            instance.save(update_fields=["is_nanos"])
+            if not etl_revision:
+                instance.save()
+        elif changed_fields and not etl_revision:
+            instance.save(update_fields=changed_fields)
 
         return {"table_id": instance.table_id, "params": params}
 
@@ -1561,7 +1812,10 @@ class EtlStorage:
         fields_dict = fields_dict or {}
 
         # 存储配置 && 清洗配置
-        collector_config = {"etl_params": result_table_config.get("option", {})}
+        # 对账版本仅供内部核对，不属于可编辑的清洗参数。保留原始结果表选项。
+        etl_params = (result_table_config.get("option") or {}).copy()
+        etl_params.pop(cls.ETL_REVISION_OPTION, None)
+        collector_config = {"etl_params": etl_params}
         if result_table_storage:
             collector_config["storage_cluster_id"] = result_table_storage["cluster_config"]["cluster_id"]
             collector_config["storage_cluster_name"] = result_table_storage["cluster_config"].get("cluster_name", "")
@@ -1806,10 +2060,32 @@ class EtlStorage:
         }
         bkdata_json_config["extract"]["next"]["next"].append(path_config)
 
+    @staticmethod
+    def _has_index_mapping_ignore_above(index_settings: dict) -> bool:
+        """检查 index_settings 是否已通过任意 ES 写法显式配置 ignore_above"""
+        if "index.mapping.ignore_above" in index_settings or "mapping.ignore_above" in index_settings:
+            return True
+        index_mapping = index_settings.get("index.mapping")
+        if isinstance(index_mapping, dict) and "ignore_above" in index_mapping:
+            return True
+        mapping = index_settings.get("mapping")
+        if isinstance(mapping, dict) and "ignore_above" in mapping:
+            return True
+        index_cfg = index_settings.get("index")
+        if isinstance(index_cfg, dict):
+            if "mapping.ignore_above" in index_cfg:
+                return True
+            nested_mapping = index_cfg.get("mapping")
+            if isinstance(nested_mapping, dict) and "ignore_above" in nested_mapping:
+                return True
+        return False
+
     @classmethod
     def _deal_hot_warm_config(cls, allocation_min_days: int, hot_warm_config: dict, params: dict) -> dict:
-        # 是否启用冷热集群
         if not allocation_min_days:
+            # 更新请求只将 default_storage_config 转为 external_storage。ES 必须显式清除旧分层规则。
+            if allocation_min_days == 0 and params.get("default_storage") == STORAGE_CLUSTER_TYPE:
+                params["default_storage_config"].update(warm_phase_days=0, warm_phase_settings={})
             return params
 
         if not hot_warm_config or not hot_warm_config.get("is_enabled"):
@@ -1836,169 +2112,3 @@ class EtlStorage:
             }
         )
         return params
-
-    @classmethod
-    def update_or_create_pattern_result_table(
-        cls,
-        instance: CollectorConfig,
-        table_id: str,
-        storage_cluster_id: int,
-        allocation_min_days: int,
-        storage_replies: int,
-        es_version: str = "5.X",
-        hot_warm_config: dict = None,
-        es_shards: int = settings.ES_SHARDS,
-        index_settings: dict = None,
-        total_shards_per_node: int = None,
-        retention: int = 180,
-        storage_cluster_type=STORAGE_CLUSTER_TYPE,
-    ):
-        """
-        创建或更新 Pattern 结果表
-        :param instance: 采集项配置/采集插件
-        :param table_id: 结果表ID
-        :param storage_cluster_id: 存储集群id
-        :param retention: 数据保留时间
-        :param allocation_min_days: 执行分配的等待天数
-        :param storage_replies: 存储副本数量
-        :param es_version: es
-        :param hot_warm_config: 冷热数据配置
-        :param es_shards: es分片数
-        :param index_settings: 索引配置
-        :param total_shards_per_node: 每个节点的分片总数
-        :param storage_cluster_type 存储集群类型
-        """
-
-        # ES 配置
-        es_config = get_es_config(instance.get_bk_biz_id())
-
-        # 时间格式
-        date_format = es_config["ES_DATE_FORMAT"]
-
-        # 需要切分的大小阈值，单位（GB）
-        storage_shards_size = instance.storage_shards_size or es_config["ES_SHARDS_SIZE"]
-        slice_size = es_shards * storage_shards_size
-
-        # index分片时间间隔，单位（分钟）
-        slice_gap = es_config["ES_SLICE_GAP"]
-
-        # ES兼容—mapping设置
-        param_mapping = {
-            "dynamic_templates": [
-                {
-                    "strings_as_keywords": {
-                        "match_mapping_type": "string",
-                        "mapping": {"norms": "false", "type": "keyword"},
-                    }
-                }
-            ],
-        }
-        if es_version.startswith("5."):
-            param_mapping["_all"] = {"enabled": True}
-            param_mapping["include_in_all"] = False
-
-        params = {
-            "bk_data_id": instance.bk_data_id,
-            # 必须为 库名.表名
-            "table_id": table_id,
-            "table_name_zh": f"{instance.get_name()}_Pattern",
-            "is_custom_table": True,
-            "schema_type": "free",
-            "default_storage": storage_cluster_type,
-            "default_storage_config": {
-                "cluster_id": storage_cluster_id,
-                "storage_cluster_id": storage_cluster_id,
-                **build_storage_retention_config(storage_cluster_type, retention),
-                "date_format": date_format,
-                "slice_size": slice_size,
-                "slice_gap": slice_gap,
-                "mapping_settings": param_mapping,
-                "index_settings": {
-                    "number_of_shards": es_shards,
-                    "number_of_replicas": storage_replies,
-                },
-            },
-            "is_time_field_only": True,
-            "bk_biz_id": instance.get_bk_biz_id(),
-            "label": instance.category_id,
-            "option": {
-                "time_field": {"unit": "millisecond", "name": "dtEventTimeStamp", "type": "date"},
-                "es_unique_field_list": ["signature"],
-            },
-            "time_alias_name": "utctime",
-            "time_option": {
-                "es_type": "date",
-                "es_format": "epoch_millis",
-                "time_format": "yyyy-MM-dd HH:mm:ss",
-                "time_zone": 0,
-            },
-            "field_list": [
-                {
-                    "field_name": "dtEventTimeStamp",
-                    "field_type": "timestamp",
-                    "tag": "dimension",
-                    "alias_name": "utctime",
-                    "description": "数据时间",
-                    "option": {
-                        "es_type": "date",
-                        "es_format": "epoch_millis",
-                        "time_format": "yyyy-MM-dd HH:mm:ss",
-                        "time_zone": 0,
-                    },
-                },
-                {
-                    "field_name": "log",
-                    "field_type": "string",
-                    "tag": "metric",
-                    "alias_name": "data",
-                    "description": "log",
-                    "option": build_es_option_type("text", es_version),
-                },
-                {
-                    "field_name": "pattern",
-                    "field_type": "string",
-                    "tag": "metric",
-                    "alias_name": "pattern",
-                    "description": "pattern",
-                    "option": build_es_option_type("keyword", es_version),
-                },
-                {
-                    "field_name": "signature",
-                    "field_type": "string",
-                    "tag": "metric",
-                    "alias_name": "signature",
-                    "description": "signature",
-                    "option": build_es_option_type("keyword", es_version),
-                },
-            ],
-            "warm_phase_days": 0,
-            "warm_phase_settings": {},
-        }
-        index_settings = index_settings or {}
-        if total_shards_per_node is not None and total_shards_per_node > 0:
-            index_settings.update({"index.routing.allocation.total_shards_per_node": total_shards_per_node})
-        params["default_storage_config"]["index_settings"].update(index_settings)
-
-        # 增加冷热集群配置参数
-        params = cls._deal_hot_warm_config(allocation_min_days, hot_warm_config, params)
-
-        # 获取结果表是否已经创建，如果创建则选择更新
-        table_id = ""
-        try:
-            table_id = TransferApi.get_result_table({"table_id": params["table_id"]}).get("table_id")
-        except ApiResultError:
-            pass
-
-        # 兼容插件与采集项
-        if not table_id:
-            # 创建结果表
-            params["is_enable"] = True
-            table_id = TransferApi.create_result_table(params)["table_id"]
-        else:
-            # 更新结果表
-            params["table_id"] = table_id
-            from apps.log_databus.tasks.collector import modify_result_table
-
-            modify_result_table.delay(params)
-
-        return {"table_id": table_id, "params": params}

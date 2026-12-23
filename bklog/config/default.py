@@ -21,6 +21,7 @@ the project delivered to anyone in the future.
 
 # ruff: noqa: F405
 
+import logging
 import os
 import sys
 
@@ -30,7 +31,7 @@ from django.http import HttpResponseRedirect
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
 
-from config.log import get_logging_config_dict
+from config.log import get_logging_config_dict, redact_rio_credentials
 from config import kms
 from apps.utils.crypto import LEGACY_SYMMETRIC_CIPHER_CLASSES
 
@@ -118,6 +119,11 @@ else:
 
 SESSION_EXPIRE_AT_BROWSER_CLOSE = True
 
+# Web 和 API 分别按部署注入，未配置时 Blueapps 不识别 RIO 请求。
+RIO_TOKEN = os.getenv("BKAPP_RIO_TOKEN", "").strip()
+if RIO_TOKEN:
+    logging.getLogger("component").addFilter(redact_rio_credentials)
+
 # 设置pyinstrument的profiler开关
 PYINSTRUMENT_URL_ARGUMENT = "bk-log-profile"
 
@@ -149,6 +155,7 @@ MIDDLEWARE = (
     "apps.middleware.apigw.ApiGatewayJWTMiddleware",  # JWT 认证，解析请求头中的 X-Bkapi-JWT，获取 request.jwt 对象
     "apigw_manager.apigw.authentication.ApiGatewayJWTAppMiddleware",  # 根据 request.jwt，获取 request.app 对象
     "apigw_manager.apigw.authentication.ApiGatewayJWTUserMiddleware",  # 根据 request.jwt，获取 request.user 对象
+    *(("blueapps.account.components.rio.middlewares.RioLoginRequiredMiddleware",) if RIO_TOKEN else ()),
     # "blueapps.account.middlewares.LoginRequiredMiddleware",
     # 注释掉是因为ApiTokenAuthenticationMiddleware中针对非TOKEN校验的会继承父类
     "apps.middleware.api_token_middleware.ApiTokenAuthenticationMiddleware",
@@ -251,6 +258,7 @@ CELERY_IMPORTS = (
     "apps.log_measure.tasks.report",
     "apps.log_extract.tasks",
     "apps.log_clustering.tasks.msg",
+    "apps.log_clustering.tasks.quix",
     "apps.log_clustering.tasks.sync_pattern",
     "apps.log_clustering.tasks.subscription",
     "apps.log_extract.tasks.extract",
@@ -416,6 +424,7 @@ if "paas" in BK_PAAS_HOST:
 else:
     BK_CC_HOST = "://cmdb.".join(BK_PAAS_HOST.split("://"))
 BKDATA_URL = BK_PAAS_HOST
+BKBASE_V4_URL = os.environ.get("BKBASE_V4_URL", "")
 MONITOR_URL = ""
 BK_DOC_URL = "https://bk.tencent.com/docs/"
 BK_LOG_ACCESS_GUIDE_URL = os.getenv("BKAPP_LOG_ACCESS_GUIDE_URL", "")
@@ -438,7 +447,12 @@ APIGW_MANAGERS = f"[{','.join(os.getenv('BKAPP_APIGW_MANAGERS', 'admin').split('
 # 网关名称
 BK_APIGW_NAME = os.getenv("BKAPP_APIGW_NAME", "bk-log-search")
 # APIGW 接口地址模板
+ESB_DISABLED = os.getenv("BKPAAS_ESB_ENABLED", "").strip().lower() == "false"
 BK_API_URL_TMPL = os.getenv("BKAPP_API_URL_TMPL", f"{PAAS_API_HOST}/api/{{api_name}}/")
+if ESB_DISABLED:
+    BK_API_URL_TMPL = (
+        os.getenv("BKAPP_API_URL_TMPL") or os.getenv("BK_API_URL_TMPL") or f"{PAAS_API_HOST}/api/{{api_name}}"
+    ).rstrip("/")
 BK_APIGW_JWT_PROVIDER_CLS = "apps.middleware.apigw.ApiGatewayJWTProvider"
 # APIGW 同步配置
 SYNC_APIGATEWAY_ENABLED = os.getenv("BKAPP_SYNC_APIGATEWAY_ENABLED", "on")
@@ -458,6 +472,9 @@ BK_HOT_WARM_CONFIG_URL = (
     "https://www.elastic.co/guide/en/elasticsearch/reference/master/modules-cluster.html#shard-allocation-awareness"
 )
 BK_COMPONENT_API_URL = os.environ.get("BK_COMPONENT_API_URL")
+BK_USER_WEB_API_URL_FRONTEND = (
+    os.getenv("BK_USER_WEB_API_URL") or f"{(BK_COMPONENT_API_URL or BK_PAAS_HOST).rstrip('/')}/api/bk-user-web/prod/"
+)
 DEPLOY_MODE = os.environ.get("DEPLOY_MODE", "")
 
 from iam_engine.settings import load_iam_settings, resolve_iam_gateway_url
@@ -592,6 +609,7 @@ AUTH_USER_MODEL = "account.User"
 AUTHENTICATION_BACKENDS = (
     "apps.middleware.api_token_middleware.ApiTokenAuthBackend",
     "apps.middleware.apigw.UserModelBackend",
+    *(("blueapps.account.components.rio.backends.RioBackend",) if RIO_TOKEN else ()),
     "blueapps.account.backends.BkJwtBackend",
     "blueapps.account.backends.UserBackend",
     "django.contrib.auth.backends.ModelBackend",
@@ -635,6 +653,8 @@ FEATURE_TOGGLE = {
     "scenario_log": os.environ.get("BKAPP_FEATURE_SCENARIO_LOG", "on"),  # 采集
     "scenario_bkdata": "on",  # 数据平台
     "scenario_es": os.environ.get("BKAPP_FEATURE_SCENARIO_ES", "on"),  # 第三方ES：依赖采集接入
+    # 日志采集 V4 数据链路，数据库中的特性开关配置优先
+    "log_v4_data_link": "on",
     # 日志采集-字段类型
     "es_type_object": os.environ.get("BKAPP_ES_TYPE_OBJECT", "on"),
     "es_type_nested": os.environ.get("BKAPP_ES_TYPE_NESTED", "off"),
@@ -982,6 +1002,9 @@ BKLOG_CONFIG_KIND = os.getenv("BKAPP_BKLOG_CONFIG_KIND", "BkLogConfig")
 BKLOG_CONFIG_API_VERSION = os.getenv("BKAPP_BKLOG_CONFIG_API_VERSION", "bk.tencent.com/v1alpha1")
 BKLOG_CONFIG_VERSION = os.getenv("BKAPP_BKLOG_CONFIG_VERSION", "v1alpha1")
 
+# 日志聚类轻量化：覆盖 BKFara 网关地址；为空时使用 domains 中的公共网关地址
+BKFARA_API_URL = os.getenv("BKAPP_BKFARA_API_URL", "")
+
 # 是否关闭权限中心校验
 IGNORE_IAM_PERMISSION = os.environ.get("BKAPP_IGNORE_IAM_PERMISSION", False)
 
@@ -1215,6 +1238,11 @@ MAKO_TEMPLATE_DIR = [os.path.join(PROJECT_ROOT, directory) for directory in ["st
 
 VUE_INDEX = "index.html"
 
+# 前端运行版本：V2 / V3（忽略大小写，未配置或非法值回落 V2）
+# 可通过环境变量 BKAPP_RUN_WEB_VERSION 或 RUN_WEB_VERSION 覆盖
+_RUN_WEB_VERSION_RAW = (os.getenv("BKAPP_RUN_WEB_VERSION") or os.getenv("RUN_WEB_VERSION") or "V2").strip().upper()
+RUN_WEB_VERSION = "V3" if _RUN_WEB_VERSION_RAW == "V3" else "V2"
+
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
@@ -1364,7 +1392,7 @@ LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY", "")
 
 # 是否启用多租户模式
 ENABLE_MULTI_TENANT_MODE = os.getenv("ENABLE_MULTI_TENANT_MODE", "false").lower() == "true"
-BK_ADMIN_USERNAME = os.getenv("BK_ADMIN_USERNAME", "bk_admin")
+BK_ADMIN_USERNAME = os.getenv("BK_ADMIN_USERNAME")
 # 是否启用全局租户（blueapps依赖）
 IS_GLOBAL_TENANT = True
 # 为了统一多租户和非多租户场景的逻辑，默认使用system租户
@@ -1372,11 +1400,11 @@ BK_APP_TENANT_ID = "system"
 ALL_TENANT_SET_ID = 1
 # 已经初始化的租户列表
 INITIALIZED_TENANT_LIST = [BK_APP_TENANT_ID]
-# 兼容非多租户模式
-APIGW_ENABLED = not (ENABLE_MULTI_TENANT_MODE or "test" in sys.argv)
-USE_APIGW = os.getenv("BKAPP_USE_APIGW", "false").lower() == "true"
+# Blueapps 用此开关在 ready 中从 ESB 拉取公钥。网关 JWT 验签独立使用 sync_apigw 同步的公钥。
+APIGW_ENABLED = not (ESB_DISABLED or ENABLE_MULTI_TENANT_MODE or "test" in sys.argv)
+USE_APIGW = ESB_DISABLED or os.getenv("BKAPP_USE_APIGW", "false").lower() == "true"
 
-# 与监控统一的 NodeMan V3 环境级总开关，默认关闭。
+# 与监控统一的 NodeMan V3 环境级总开关。为 true 时强制准入，其余取值为 false 并按 DB 灰度。
 ENABLE_NODEMAN_V3 = os.getenv("BKAPP_ENABLE_NODEMAN_V3", "false").lower() == "true"
 
 # 节点管理 V3 网关地址。留空时按 APIGW 约定拼接，联调环境可直连指定地址；

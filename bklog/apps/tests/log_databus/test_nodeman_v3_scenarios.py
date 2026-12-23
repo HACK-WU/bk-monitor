@@ -267,6 +267,19 @@ class V2OutboundZeroGateTest(TestCase):
         installer.destroy()
         self.assertEqual(self.v2_calls, [])
 
+    def test_default_syslog_listener_survives_create_and_port_change(self):
+        self.collector_config.collector_scenario_id = CollectorScenarioEnum.SYSLOG.value
+        installer = self._installer()
+        installer.apply({"syslog_protocol": "UDP", "syslog_port": 514})
+        installer.apply({"syslog_protocol": "UDP", "syslog_port": 1514})
+
+        created = self.v3_client.payloads_of("create", "collector")[0]
+        updated = self.v3_client.payloads_of("update", "collector")[0]["deploy_policies"][0]
+        for policy, port in ((created, 514), (updated, 1514)):
+            context = policy["specs"][0]["param"]["custom_config_context"]
+            self.assertEqual(context["local"][0]["host"], "{{ cmdb_instance.host.bk_host_innerip }}:" + str(port))
+        self.assertEqual(self.v2_calls, [])
+
     def test_lifecycle_only_touches_v3_deploy_policy_apis(self):
         installer = self._installer()
         installer.apply(self.collector_config.params)
@@ -428,8 +441,8 @@ class AgentStatusV3Test(TestCase):
         self.assertEqual(result, {})
         self.assertEqual(client.payloads, [])
 
-    @nodeman_v3_toggle("on", enabled=False)
-    def test_total_switch_off_routes_agent_status_to_v2(self):
+    @nodeman_v3_toggle("off", enabled=False)
+    def test_toggle_off_routes_agent_status_to_v2(self):
         from apps.log_search.handlers.biz import BizHandler
 
         with (
@@ -441,7 +454,7 @@ class AgentStatusV3Test(TestCase):
             patch.object(
                 BizHandler,
                 "_get_agent_status_v3",
-                side_effect=AssertionError("环境总开关关闭时不应查询 NodeMan V3"),
+                side_effect=AssertionError("未准入 V3 时不应查询 NodeMan V3"),
             ),
         ):
             result = BizHandler(BK_BIZ_ID).get_agent_status([{"bk_host_id": 1}])

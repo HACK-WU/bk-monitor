@@ -55,11 +55,27 @@ export function formatSecondCount(value: number): string {
   return String(Math.round(value * 100) / 100);
 }
 
+/** Token 压缩单位表，按阈值从大到小匹配（1e6 → m，1e3 → k） */
+const TOKEN_UNITS: [number, string][] = [
+  [1e6, 'm'],
+  [1e3, 'k'],
+];
+
 /**
- * @description 将 Token 数量格式化为千分位文本
+ * @description 将 Token 数量格式化为 14.2m / 42k，不足 1000 时取整输出
  */
-export function formatTokenCount(value: number): string {
-  return value.toLocaleString('en-US');
+export function formatCompactToken(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  // 先取整，既消除 935.0999999999885 这类浮点尾差，也避免 999.6 被判为 <1000 而显示成 1000
+  const rounded = Math.round(value);
+  for (const [threshold, unit] of TOKEN_UNITS) {
+    if (rounded >= threshold) {
+      const compact = rounded / threshold;
+      const text = Number.isInteger(compact) ? `${compact}` : compact.toFixed(1).replace(/\.0$/, '');
+      return `${text}${unit}`;
+    }
+  }
+  return `${rounded}`;
 }
 
 /**

@@ -39,6 +39,8 @@ from .data_link import (  # noqa
     LogDataBusConfig,
     LogResultTableConfig,
     GraphRelationBindingConfig,
+    FlowConfig,
+    LogClusteringSinkConfig,
     ResultTableConfig,
     SurrealDBBindingConfig,
     VMStorageBindingConfig,
@@ -179,6 +181,8 @@ __all__ = [
     "BkBaseResultTable",
     "GraphRelationBindingConfig",
     "SurrealDBBindingConfig",
+    "FlowConfig",
+    "LogClusteringSinkConfig",
     "VmQueryClusterConfig",
     # resource relation
     "EntityMeta",

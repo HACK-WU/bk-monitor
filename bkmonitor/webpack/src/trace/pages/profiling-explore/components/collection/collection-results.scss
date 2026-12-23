@@ -20,10 +20,23 @@
 
   .collection-result-processes {
     display: block;
-    max-width: 300px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .task-name-button {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #3a84ff;
+    white-space: nowrap;
+    cursor: pointer;
+
+    &:hover {
+      color: #5594fa;
+    }
   }
 }
 
@@ -53,5 +66,41 @@
     margin: 0 0 16px;
     font-size: 14px;
     color: #63656e;
+  }
+}
+
+.collection-error-message-dialog.bk-dialog {
+  .bk-modal-footer {
+    display: none;
+  }
+}
+
+/* 同时带 light 与自定义 token，特异性高于 global.scss 里单独的 [data-theme~='light']，避免阴影等被覆盖 */
+.tippy-box[data-theme~='collection-result-process-popover'] {
+  .tippy-content {
+    padding: 0;
+  }
+
+  .process-list {
+    max-height: 200px;
+    padding: 5px 9px;
+    overflow: hidden;
+
+    &:hover {
+      overflow-y: auto;
+    }
+
+    .process-popover-item {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+
+      .dot {
+        width: 5px;
+        height: 5px;
+        background: #fff;
+        border-radius: 50%;
+      }
+    }
   }
 }

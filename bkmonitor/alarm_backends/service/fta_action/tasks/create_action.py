@@ -254,6 +254,9 @@ class CreateIntervalActionProcessor:
         for action_id, action_instance in self.need_polled_actions.items():
             # 当上一次任务结束时间已经满足了轮转，则需要创建任务
             alert = polled_alert_docs.get(action_instance.alerts[0], None)
+            if alert and alert.is_dispatch_noise:
+                self.finished_actions.append(action_id)
+                continue
             alert_latest_time = alert.latest_time if alert else 0
             previous_time = action_instance.inputs.get("alert_latest_time", 0)
             if alert and action_instance.is_parent_action and action_instance.inputs.get("shield_source_time"):
@@ -355,10 +358,20 @@ class CreateActionProcessor:
         alert_ids = alert_ids or [alert.id for alert in alerts]
         alert_keys = [AlertKey(alert_id=alert_id, strategy_id=self.strategy_id) for alert_id in alert_ids]
         self.alert_objs = {alert.id: alert for alert in Alert.mget(alert_keys)}
+        is_lifecycle_signal = (
+            signal in (ActionSignal.ABNORMAL, ActionSignal.NO_DATA, ActionSignal.RECOVERED, ActionSignal.CLOSED)
+            and relation_id is None
+            and not execute_times
+            and not is_unshielded
+            and notice_type == ActionNoticeType.NORMAL
+        )
         self.alerts = [
             AlertDocument(**alert.data)
             for alert in self.alert_objs.values()
-            if not alert.shield_end_close and alert.is_valid_handle(execute_times, relation_id)
+            if not alert.shield_end_close
+            and (not alert.is_dispatch_noise or is_lifecycle_signal)
+            and not (notice_type == ActionNoticeType.UPGRADE and alert.is_dispatch_suppressed)
+            and alert.is_valid_handle(execute_times, relation_id)
         ]
         self.is_alert_shielded = False
         self.historical_shield_ids = {}
@@ -400,13 +413,17 @@ class CreateActionProcessor:
                 if user not in target_notify_info[notice_way]:
                     target_notify_info[notice_way].append(user)
 
-    def _get_merged_notice_details(self, assignee_manager):
+    def _get_merged_notice_details(self, assignee_manager, *, dispatch_suppressed=False):
         """合并默认、分派和订阅接收人，并保证主通知优先于关注通知。"""
-        notify_info = assignee_manager.get_notify_info()
-        follow_notify_info = assignee_manager.get_notify_info(user_type=UserGroupType.FOLLOWER)
-        if not notify_info and self.notice_type != ActionNoticeType.UPGRADE:
-            notify_configs = {notice_way: [] for notice_way in follow_notify_info.keys()}
-            notify_info = assignee_manager.get_appointee_notify_info(notify_configs)
+        if dispatch_suppressed:
+            # 跳过普通主送、关注和负责人回退，保留独立订阅。
+            notify_info, follow_notify_info = {}, {}
+        else:
+            notify_info = assignee_manager.get_notify_info()
+            follow_notify_info = assignee_manager.get_notify_info(user_type=UserGroupType.FOLLOWER)
+            if not notify_info and self.notice_type != ActionNoticeType.UPGRADE:
+                notify_configs = {notice_way: [] for notice_way in follow_notify_info.keys()}
+                notify_info = assignee_manager.get_appointee_notify_info(notify_configs)
 
         subscription_notify_info, subscription_follow_notify_info = assignee_manager.get_subscription_notify_info()
         self._merge_notify_info(notify_info, subscription_notify_info)
@@ -459,7 +476,7 @@ class CreateActionProcessor:
             self.notice = copy.deepcopy(DEFAULT_NOTICE_ACTION)
             actions = []
 
-        if self.notice.get("config_id"):
+        if self.notice.get("config_id") is not None:
             # 订阅只能在具体告警上判断是否命中，因此通知关系不能在策略级提前丢弃。
             actions.append(self.notice)
 
@@ -564,7 +581,12 @@ class CreateActionProcessor:
             assign_labels["status"] = metrics.StatusEnum.from_exc(exc)
 
         metrics.ALERT_ASSIGN_PROCESS_COUNT.labels(**assign_labels).inc()
-        if self.execute_times == 0 and self.notice_type != ActionNoticeType.UPGRADE and exc is None:
+        if (
+            not alert.is_dispatch_suppressed
+            and self.execute_times == 0
+            and self.notice_type != ActionNoticeType.UPGRADE
+            and exc is None
+        ):
             # 创建流程单据，仅第一次分派的时候进行操作
             for itsm_action_id in assignee_manager.itsm_actions.keys():
                 if str(itsm_action_id) not in action_configs:
@@ -682,6 +704,22 @@ class CreateActionProcessor:
             self.execute_times,
             self.relation_id,
         )
+        new_actions = []
+        self.is_alert_shielded, shield_ids = self.get_alert_shield_result()
+        # 创建推送队列的人员信息
+        self.create_message_queue_action(new_actions)
+
+        # 只有旧快照的全局噪声才过滤整条告警。分方向降噪须保留独立订阅和策略套餐。
+        self.alerts = [alert for alert in self.alerts if not alert.is_dispatch_noise]
+        self.alert_ids = [alert.id for alert in self.alerts]
+        if not self.alerts:
+            return new_actions
+
+        alert: AlertDocument = self.alerts[0]
+        if alert.is_no_data() and self.signal in [ActionSignal.RECOVERED, ActionSignal.CLOSED]:
+            # 无数据告警恢复和关闭的时候， 只推送消息队列，不发送通知
+            return new_actions
+
         actions = self.get_action_relations()
         assign_mode = self.notice.get("options", {}).get("assign_mode") or []
         is_subscription_only_notice = (
@@ -690,16 +728,6 @@ class CreateActionProcessor:
             and not self.notice.get("user_groups")
             and AssignMode.BY_RULE not in assign_mode
         )
-        new_actions = []
-        self.is_alert_shielded, shield_ids = self.get_alert_shield_result()
-        # 创建推送队列的人员信息
-        self.create_message_queue_action(new_actions)
-
-        alert: AlertDocument = self.alerts[0]
-        if alert.is_no_data() and self.signal in [ActionSignal.RECOVERED, ActionSignal.CLOSED]:
-            # 无数据告警恢复和关闭的时候， 只推送消息队列，不发送通知
-            return new_actions
-
         if not actions:
             # 策略配置的notice 和 action 未命中当前的signal
             logger.info(
@@ -736,6 +764,7 @@ class CreateActionProcessor:
         # 根据用户组信息获取人员
         alert_logs = []
         qos_alerts = []
+        suppressed_without_receivers = set()
         current_qos_count = 0
         # 单批兜底解析备忘: 每个缺失 config_id 在本批内只解析一次(含 DB-miss/异常/门控关闭等结果),
         # 避免同批多条告警引用同一缺失套餐时反复回查 DB(批内穿透)
@@ -759,10 +788,12 @@ class CreateActionProcessor:
             if not assignee_manager:
                 # 告警分派异常, 搜索日志: [alert assign error]
                 continue
-            if not assignee_manager.is_matched and not self.strategy_id:
-                # 第三方告警如果没有适配到的规则，直接忽略
+            if not assignee_manager.is_matched and not self.strategy_id and not alert.has_ai_or_noise_decision:
+                # 后续通知不重算 AI 和噪声，第三方告警若建档时命中过这两类规则仍需处理独立订阅。
                 continue
-            if self.notice_type == ActionNoticeType.UPGRADE:
+            if alert.is_dispatch_suppressed:
+                followers = []
+            elif self.notice_type == ActionNoticeType.UPGRADE:
                 # 告警升级
                 supervisors = assignee_manager.get_supervisors()
                 followers = assignee_manager.get_supervisors(user_type=UserGroupType.FOLLOWER)
@@ -852,7 +883,7 @@ class CreateActionProcessor:
                 if action_plugin["plugin_type"] == ActionPluginType.NOTICE:
                     if merged_notice_info is None:
                         merged_notice_info, subscription_follow_notify_info = self._get_merged_notice_details(
-                            assignee_manager
+                            assignee_manager, dispatch_suppressed=alert.is_dispatch_suppressed
                         )
                         notice_follower_users = []
                         for notice_way, users in subscription_follow_notify_info.items():
@@ -878,11 +909,23 @@ class CreateActionProcessor:
                             )
                     notify_info, follow_notify_info = merged_notice_info
                     # 当前通知时段没有接收人时，已有告警组或已命中分派仍需保留父动作，供周期任务后续补发。
-                    has_existing_notice_lifecycle = bool(self.notice.get("user_groups")) or assignee_manager.is_matched
+                    has_existing_notice_lifecycle = not alert.is_dispatch_suppressed and (
+                        bool(self.notice.get("user_groups")) or assignee_manager.overrides_notice
+                    )
+                    if self.notice_type == ActionNoticeType.UPGRADE:
+                        # 只为本轮的升级组保留父动作。所有级别都已通知后无需再建空任务。
+                        receivers = (
+                            assignee_manager.notice_appointees_object
+                            if assignee_manager.overrides_notice
+                            else assignee_manager.origin_notice_users_object
+                        )
+                        has_existing_notice_lifecycle = receivers and (receivers.user_groups or receivers.follow_groups)
                     has_current_receivers = self.has_notice_receivers(notify_info) or self.has_notice_receivers(
                         follow_notify_info
                     )
                     if not has_existing_notice_lifecycle and not has_current_receivers:
+                        if alert.is_dispatch_suppressed and len(actions) == 1:
+                            suppressed_without_receivers.add(alert.id)
                         logger.info(
                             "[create actions]skip notice action for alert(%s) strategy(%s) signal(%s) "
                             "because no receiver matched",
@@ -938,9 +981,10 @@ class CreateActionProcessor:
             len(new_actions),
             new_actions,
         )
-        # 更新是否已经处理的状态至告警
-        # 当前告警如果是降噪处理，也认为是已经处理，不需要创建任务出来
-        is_handled = True if self.noise_reduce_result else bool(new_actions)
+        # 唯一通知被定向阻断且无订阅时也已处理，避免持续异常反复触发首次处理。
+        is_handled = bool(
+            self.noise_reduce_result or new_actions or suppressed_without_receivers == set(self.alert_ids)
+        )
         self.update_alert_documents(
             alerts_assignee, shield_ids, is_handled, alerts_appointee, alerts_supervisor, alerts_follower
         )
